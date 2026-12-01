@@ -1,0 +1,27 @@
+{
+  "tag": "judge2-glmflash-181517",
+  "bundle": "/Users/soufiane/GitHub/quartet-buddy/QuartetBuddy/build/Quartet Buddy.app",
+  "git_sha": "5d89086",
+  "version": "0.3",
+  "cold_launch_ms": 355.0,
+  "insert_ready_ms": 706.5,
+  "warm_cpu_pct": 2.8,
+  "warm_cpu_samples": [
+    0.0,
+    3.4,
+    3.3,
+    3.2,
+    4.1
+  ],
+  "warm_rss_mb": 87.265625,
+  "window_cpu_pct": 3.78,
+  "window_cpu_samples": [
+    0.0,
+    3.9,
+    6.0,
+    4.3,
+    4.7
+  ],
+  "window_rss_mb": 123.671875,
+  "restored": true
+}

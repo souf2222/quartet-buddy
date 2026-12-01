@@ -972,6 +972,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 QuartetControlController.shared.show()
             }
         }
+        // Debug-only: hide the control window after <seconds> (the benchmark's
+        // post-window-close check). Off by default; never fires in production.
+        if let closeSec = ProcessInfo.processInfo.environment["QB_AUTO_CLOSE"],
+           let delay = Double(closeSec) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                QBLog.log("control: AUTO-CLOSE debug trigger")
+                let control = QuartetControlController.shared
+                if control.isVisible { control.toggleShown() }
+            }
+        }
         if ProcessInfo.processInfo.environment["QB_AUTO_SETTINGS"] == "1" {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
                 QBLog.log("settings: AUTO-OPEN debug trigger")
@@ -1072,7 +1082,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.deadCycles = 0
                     self.resetsSpent = 0
                     self.lastArrivalAt = Date()
-                    _ = self.ensureDirectUSB()
+                    let standalone = self.ensureDirectUSB()
+                    if self.glueLaunchDecisionPending {
+                        self.glueLaunchDecisionPending = false
+                        if standalone {
+                            // Standalone-first: the daemon is absent — skip
+                            // the glue handshake entirely (no 7-port scan,
+                            // no WRITE FAILED noise). The reconnect chain is
+                            // armed so a daemon that appears later is still
+                            // detected at the backoff cadence.
+                            self.scheduleReconnect()
+                        } else {
+                            // The daemon holds the device exclusively — glue
+                            // stays primary (legacy path).
+                            self.glue.connect()
+                        }
+                    }
                     self.refreshMenu()
                 }
             } else {
@@ -1153,6 +1178,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setupGlue() {
         glue.onState = { [weak self] state in
             self?.refreshMenu()
+            if state == .connected {
+                // the daemon is back — reset the retry backoff
+                self?.reconnectAttempts = 0
+            }
             if state == .disconnected {
                 // per-connection push records reset — the next tree re-applies
                 self?.pushedHardwareTrims.removeAll()
@@ -1199,14 +1228,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             self.refreshMenu()
         }
-        glue.connect()
+        // NO glue.connect() here: the launch-time handshake is decided in
+        // the presence arrival (standalone-first — see below). Connecting
+        // unconditionally meant the 7-port scan ran on every standalone
+        // launch, and the resulting zombie .connected state reset the
+        // reconnect backoff (a fixed 3 s retry loop + WRITE FAILED noise).
     }
 
+    /// The launch-time transport decision is pending until the presence
+    /// arrival resolves it. Consumed by the arrival handler.
+    private var glueLaunchDecisionPending = true
+
     private var reconnectTimer: Timer?
+    /// How many failed reconnects in a row (resets on a clean connect).
+    private var reconnectAttempts = 0
+    /// Backoff before the next reconnect attempt: 3 s, doubling, capped at
+    /// 60 s. The daemon may be away for a while (the app works fully
+    /// offline via direct-USB) — retrying every 3 s is pure churn.
+    private var reconnectDelay: Double {
+        min(3.0 * pow(2.0, Double(reconnectAttempts)), 60.0)
+    }
     private func scheduleReconnect() {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.reconnectTimer == nil else { return }
-            self.reconnectTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: false) { [weak self] _ in
+            let delay = self.reconnectDelay
+            self.reconnectAttempts += 1
+            self.reconnectTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
                 self?.reconnectTimer = nil
                 self?.glue.connect()
             }

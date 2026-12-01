@@ -1,0 +1,27 @@
+{
+  "tag": "judge3-glm-20261130-202738",
+  "bundle": "/Users/soufiane/GitHub/quartet-buddy/QuartetBuddy/build/Quartet Buddy.app",
+  "git_sha": "5d89086",
+  "version": "0.3",
+  "cold_launch_ms": 185.7,
+  "insert_ready_ms": 553.4,
+  "warm_cpu_pct": 2.4,
+  "warm_cpu_samples": [
+    0.0,
+    2.6,
+    3.0,
+    2.9,
+    3.5
+  ],
+  "warm_rss_mb": 87.625,
+  "window_cpu_pct": 3.6,
+  "window_cpu_samples": [
+    0.0,
+    3.4,
+    4.6,
+    5.2,
+    4.8
+  ],
+  "window_rss_mb": 125.578125,
+  "restored": true
+}

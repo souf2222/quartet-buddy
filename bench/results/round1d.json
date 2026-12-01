@@ -1,0 +1,26 @@
+{
+  "tag": "round1d",
+  "bundle": "/Users/soufiane/GitHub/quartet-buddy/QuartetBuddy/build/Quartet Buddy.app",
+  "git_sha": "5d89086",
+  "version": "0.3",
+  "cold_launch_ms": 414.8,
+  "warm_cpu_pct": 0.0,
+  "warm_cpu_samples": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+  ],
+  "warm_rss_mb": 65.75,
+  "window_cpu_pct": 0.0,
+  "window_cpu_samples": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+  ],
+  "window_rss_mb": 60.734375,
+  "restored": true
+}

@@ -47,7 +47,14 @@ final class GlueClient: NSObject, StreamDelegate {
                     inp.open()
                     out.open()
                     self!.treeRequested = false
-                    self!.setState(.connected)
+                    // Do NOT claim .connected yet: Stream.getStreamsToHost
+                    // hands back streams even when the port is refused — the
+                    // failure only surfaces later (the streams error out, or
+                    // the hello write fails). .connected is set in the
+                    // hasSpaceAvailable handler — the moment the socket is
+                    // actually writable — so a refused port never produces a
+                    // zombie state (which reset the reconnect backoff and
+                    // sent every write into the void).
                     // hello (getEntireTree) is sent when the output stream
                     // first reports .hasSpaceAvailable — writing any earlier
                     // (right after open(), even at .openCompleted) returns -1
@@ -166,9 +173,11 @@ final class GlueClient: NSObject, StreamDelegate {
     func stream(_ aStream: Stream, handle eventCode: Stream.Event) {
         switch eventCode {
         case .hasSpaceAvailable:
-            // first moment the socket is actually writable: send the hello
+            // first moment the socket is actually writable: claim the
+            // connection and send the hello
             if let out = outputStream, out == aStream, !treeRequested {
                 treeRequested = true
+                setState(.connected)
                 QBLog.log("glue: connected, requesting tree")
                 send(GlueProtocol.encode(VTSRecord(type: VTSType.getEntireTree.rawValue,
                                                   flag: true,

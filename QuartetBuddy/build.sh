@@ -92,6 +92,16 @@ fi
 
 # Restart: kill any running instance and launch the fresh build,
 # so compiling immediately puts the new code in the menubar.
+# `--no-launch` builds and signs only (used by the benchmark harness):
+# it never kills the running app nor opens the new bundle.
+NO_LAUNCH=0
+for arg in "$@"; do
+    if [ "$arg" = "--no-launch" ]; then NO_LAUNCH=1; fi
+done
+if [ "$NO_LAUNCH" = "1" ]; then
+    echo "built (no launch): $BUNDLE"
+    exit 0
+fi
 if pgrep -f "Quartet Buddy.app" >/dev/null 2>&1 || pgrep -x "$APPNAME" >/dev/null 2>&1; then
     echo "restarting running app…"
     pkill -f "Quartet Buddy.app" 2>/dev/null || true
