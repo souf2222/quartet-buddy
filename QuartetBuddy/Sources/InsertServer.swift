@@ -156,8 +156,6 @@ final class InsertServer: NSObject {
         var mirror: StereoABL?
         var pluginName: String?
         var desc: AudioComponentDescription?
-        var viewInfo: (bundleURL: URL, classNames: [String])?
-        var viewPrefetchState: Int = 0   // 0 idle, 1 running, 2 done
     }
 
     private(set) var pairs: [Pair] = [Pair(), Pair(), Pair(), Pair()]
@@ -322,38 +320,101 @@ final class InsertServer: NSObject {
 
     private var startRetries = 0
     private var lastStartAttempt: TimeInterval = 0
+    /// A generation token — stop() bumps it so an in-flight background
+    /// build knows to abort instead of publishing state that's about to be
+    /// torn down.
+    private var startToken: UInt64 = 0
+    /// Set synchronously on the caller's thread so a second start() cannot
+    /// kick off a parallel build while one is in flight.
+    private var building = false
+    /// Serializes build() and teardown() — a stop() during a launch must
+    /// wait for the in-flight build to finish before destroying the audio
+    /// state it created.
+    private let buildLock = NSLock()
+    /// Main-thread-owned prefetched custom-view info, keyed by pair.
+    /// Written only from main-thread dispatches; read by showPluginUI.
+    /// Kept out of Pair so a detached prefetch thread never touches pairs[].
+    private var viewInfoCache: [Int: (bundleURL: URL, classNames: [String])?] = [:]
+    private var viewPrefetchDone: Set<Int> = []
 
     func start() {
-        guard !running else { return }
+        guard !running, !building else { return }
         // a fresh burst of retries whenever a new event (wake, replug)
         // triggers a start more than 5 s after the previous attempt
         let now = Date().timeIntervalSince1970
         if now - lastStartAttempt > 5 { startRetries = 0 }
         lastStartAttempt = now
-        do {
-            try build()
-            startRetries = 0
-            running = true
-            QBLog.log("insert: running (\((0..<4).map { routeSummaryInner($0) }.joined(separator: " · ")), \(Int(sampleRate)) Hz, buffer \(Self.savedBufferFrames()) frames)")
-        } catch {
-            QBLog.log("insert: start failed — \(error.localizedDescription)")
-            teardown()
-            running = false
-            // races at relaunch (previous instance still releasing the
-            // device) — retry briefly, then give up until replug
-            if startRetries < 6 {
-                startRetries += 1
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-                    self?.start()
+        startToken += 1
+        let token = startToken   // bump BEFORE capturing so stop()'s
+                               // increment invalidates this build
+        building = true
+        // The build (tap + aggregate + plugin load) takes seconds — the
+        // ARC X constructor opens a ~26 MB resource file and blocks in it —
+        // so it must not run on the main thread. `running` flips on the
+        // main thread when the build completes.
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self, self.startToken == token else { return }
+            do {
+                try self.build()
+                guard self.startToken == token else {
+                    // stop() aborted this build — the build may have created
+                    // the tap/aggregate/IOProc. Tear it down on the main
+                    // thread so nothing leaks; the caller (presence poll,
+                    // menu) is never blocked waiting for the build.
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self else { return }
+                        self.teardown()
+                        self.building = false
+                        self.running = false
+                        QBLog.log("insert: stopped (aborted in flight)")
+                        self.onStateChange?()
+                    }
+                    return
+                }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.startToken == token else { return }
+                    self.startRetries = 0
+                    self.building = false
+                    self.running = true
+                    QBLog.log("insert: running (\((0..<4).map { self.routeSummaryInner($0) }.joined(separator: " · ")), \(Int(self.sampleRate)) Hz, buffer \(Self.savedBufferFrames()) frames)")
+                    self.onStateChange?()
+                }
+            } catch {
+                guard self.startToken == token else { return }
+                QBLog.log("insert: start failed — \(error.localizedDescription)")
+                // teardown closes windows and destroys audio state — keep it
+                // on the main thread
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.startToken == token else { return }
+                    self.teardown()
+                    self.building = false
+                    self.running = false
+                    // races at relaunch (previous instance still releasing the
+                    // device) — retry briefly, then give up until replug
+                    if self.startRetries < 6 {
+                        self.startRetries += 1
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                            self?.start()
+                        }
+                    }
+                    self.onStateChange?()
                 }
             }
         }
-        onStateChange?()
     }
 
     func stop() {
-        guard running else { return }
+        guard running || building else { return }
+        startToken += 1   // abort any in-flight background build
+        guard !building else {
+            // A build is in flight — it will tear down itself on the main
+            // thread once it finishes (token mismatch). Return immediately
+            // so the caller (presence poll, menu) never blocks the main
+            // thread for the build's duration.
+            return
+        }
         teardown()
+        building = false
         running = false
         QBLog.log("insert: stopped")
         onStateChange?()
@@ -363,6 +424,8 @@ final class InsertServer: NSObject {
         guard #available(macOS 14.2, *) else {
             throw InsertError.other("needs macOS 14.2+ for Core Audio taps")
         }
+        buildLock.lock()
+        defer { buildLock.unlock() }
         tapSilent = true
         loadPairs()
         resolveRoutes()
@@ -445,6 +508,8 @@ final class InsertServer: NSObject {
     }
 
     private func teardown() {
+        buildLock.lock()
+        defer { buildLock.unlock() }
         removeRateListener()
         if let ioProcID {
             AudioDeviceStop(aggregateID, ioProcID)
@@ -465,7 +530,8 @@ final class InsertServer: NSObject {
             pairs[i].mirror = nil
             pairs[i].desc = nil
             pairs[i].pluginName = nil
-            pairs[i].viewInfo = nil
+            viewInfoCache[i] = nil
+            viewPrefetchDone.remove(i)
         }
         // editor windows hold views owned by the (now disposed) AUs — close
         viewWindow.values.forEach { $0.close() }
@@ -1034,7 +1100,8 @@ final class InsertServer: NSObject {
         pairs[i].engine?.stop()
         pairs[i].engine = nil; pairs[i].srcNode = nil
         pairs[i].effect = nil; pairs[i].renderBuffer = nil; pairs[i].proc = nil
-        pairs[i].pluginName = nil; pairs[i].desc = nil; pairs[i].viewInfo = nil
+        pairs[i].pluginName = nil; pairs[i].desc = nil
+        viewInfoCache[i] = nil; viewPrefetchDone.remove(i)
         // the old view belongs to the disposed AU — drop the window
         viewWindow[i]?.close()
         viewWindow[i] = nil
@@ -1217,6 +1284,14 @@ final class InsertServer: NSObject {
     /// the quit-time safety net (savePluginState otherwise only runs on
     /// stop / plugin swap, so a plain quit would lose that session's tweaks).
     func savePluginStatesNow() {
+        // A background build is mutating pairs[] — skip the save rather than
+        // race it. The in-flight build is aborting anyway (stop() bumps the
+        // token), so its state is not worth persisting; the last checkpointed
+        // state stays in UserDefaults. When idle, the lock is free and the
+        // pairs[] are consistent.
+        guard !building else { return }
+        buildLock.lock()
+        defer { buildLock.unlock() }
         for i in 0..<4 {
             if let d = pairs[i].desc, let e = pairs[i].effect {
                 Self.savePluginState(i: i, desc: d, effect: e)
@@ -1231,15 +1306,21 @@ final class InsertServer: NSObject {
     /// (it deadlocks/blocks on some plugins), so we fetch it once async at
     /// plugin load and cache it.
     private func prefetchViewInfo(_ i: Int, unit: AudioUnit) {
-        pairs[i].viewPrefetchState = 1
+        let token = startToken   // stop() bumps this — a stale prefetch must not publish
         Thread.detachNewThread { [weak self] in
-            guard self != nil else { return }
-            self!.pairs[i].viewInfo = Self.readCocoaUIInfo(unit: unit)
-            self!.pairs[i].viewPrefetchState = 2
-            DispatchQueue.main.async { self!.onStateChange?() }
+            guard let self else { return }
+            let info = Self.readCocoaUIInfo(unit: unit)
+            DispatchQueue.main.async {
+                guard self.startToken == token else { return }
+                self.viewInfoCache[i] = info
+                self.viewPrefetchDone.insert(i)
+                self.onStateChange?()
+            }
         }
         DispatchQueue.global().asyncAfter(deadline: .now() + 4) { [weak self] in
-            if self?.pairs[i].viewPrefetchState == 1 {
+            DispatchQueue.main.async {
+                guard let self, self.startToken == token,
+                      !self.viewPrefetchDone.contains(i) else { return }
                 QBLog.log("insert: pair \(i) view prefetch still stuck after 4 s — generic UI if used")
             }
         }
@@ -1304,7 +1385,7 @@ final class InsertServer: NSObject {
         let unit = effect.audioUnit
 
         var view: NSView?
-        view = Self.makeCustomView(unit: unit, info: pairs[i].viewInfo, log: { QBLog.log($0) })
+        view = Self.makeCustomView(unit: unit, info: viewInfoCache[i] ?? nil, log: { QBLog.log($0) })
         if view == nil {
             view = Self.makeGenericView(i: i, effect: effect, log: { QBLog.log($0) })
         }

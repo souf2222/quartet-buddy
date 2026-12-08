@@ -613,14 +613,36 @@ final class GGLevelMeter: NSView {
     /// the transient Auto Gain target and the engine's full-scale-sample
     /// flag — the LATCH itself lives here, so the lamp stays red until
     /// the user resets it even when the tick's flag auto-decays.
+    /// During silence the meter shows only its track — nothing changed,
+    /// so nothing is redrawn (the held-peak decay still repaints, the
+    /// live level still repaints when it moves).
+    private var lastDrawnLevel = -1.0
+    private var lastDrawnPeak: Double?
+    private var lastDrawnTarget: Double?
+    private var lastDrawnClip = false
+    private var lastDrawnOverride: String?
+
     func update(level: Double, peakFraction: Double?,
                 targetFraction: Double?, clip: Bool,
                 holdText: String? = nil) {
+        if clip { clipLatched = true }
+        // sub-threshold live level reads as silence — no redraw needed
+        let level = level < 0.001 ? 0.0 : level
+        let changed = level != lastDrawnLevel
+            || peakFraction != lastDrawnPeak
+            || targetFraction != lastDrawnTarget
+            || clipLatched != lastDrawnClip
+            || holdText != lastDrawnOverride
         self.level = level
         self.peakFraction = peakFraction
         self.targetFraction = targetFraction
         readoutOverride = holdText
-        if clip { clipLatched = true }
+        guard changed else { return }
+        lastDrawnLevel = level
+        lastDrawnPeak = peakFraction
+        lastDrawnTarget = targetFraction
+        lastDrawnClip = clipLatched
+        lastDrawnOverride = holdText
         needsDisplay = true
         // the peak value reads in the hover tooltip — "Peak −14 dBFS";
         // silence (or a peak under the display floor) reads "No signal"

@@ -1,0 +1,27 @@
+{
+  "tag": "judge2-deepseek-20261130-181129",
+  "bundle": "/Users/soufiane/GitHub/quartet-buddy/QuartetBuddy/build/Quartet Buddy.app",
+  "git_sha": "5d89086",
+  "version": "0.3",
+  "cold_launch_ms": 175.1,
+  "insert_ready_ms": 590.7,
+  "warm_cpu_pct": 2.68,
+  "warm_cpu_samples": [
+    0.0,
+    3.3,
+    3.5,
+    3.0,
+    3.6
+  ],
+  "warm_rss_mb": 87.140625,
+  "window_cpu_pct": 4.94,
+  "window_cpu_samples": [
+    0.0,
+    3.4,
+    8.9,
+    5.5,
+    6.9
+  ],
+  "window_rss_mb": 129.203125,
+  "restored": true
+}

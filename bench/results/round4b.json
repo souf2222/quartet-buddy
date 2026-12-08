@@ -1,0 +1,42 @@
+{
+  "tag": "round4b",
+  "bundle": "/Users/soufiane/GitHub/quartet-buddy/QuartetBuddy/build/Quartet Buddy.app",
+  "git_sha": "5d89086",
+  "git_dirty": true,
+  "git_diff_sha": "497a8a8ed95d",
+  "bundle_mtime": "2026-11-30T22:43:21",
+  "version": "0.3",
+  "cold_launch_ms": 205.4,
+  "insert_ready_ms": 559.5,
+  "warm_cpu_pct": 2.82,
+  "warm_cpu_median": 3.4,
+  "warm_cpu_samples": [
+    0.0,
+    2.8,
+    3.4,
+    3.4,
+    4.5
+  ],
+  "warm_rss_mb": 85.90625,
+  "warm_rss_peak_mb": 86.0,
+  "window_cpu_pct": 3.92,
+  "window_cpu_median": 4.7,
+  "window_cpu_samples": [
+    0.0,
+    4.1,
+    6.0,
+    4.7,
+    4.8
+  ],
+  "window_rss_mb": 124.1875,
+  "window_rss_peak_mb": 126.8,
+  "restored": true,
+  "post_window_cpu_pct": 2.84,
+  "post_window_cpu_samples": [
+    0.0,
+    2.8,
+    3.5,
+    3.6,
+    4.3
+  ]
+}

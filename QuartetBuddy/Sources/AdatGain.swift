@@ -428,8 +428,8 @@ final class AdatGainEngine {
         if slowTick >= 10 {
             slowTick = 0
             housekeeping()
+            stabilityWatchdog()
         }
-        stabilityWatchdog()
 
         // consume the audio thread's windows
         for s in tap!.sink.drain() {
@@ -584,16 +584,18 @@ final class AdatGainEngine {
     // MARK: tap management (the SHARED metering IOProc)
 
     private func ensureTap() {
+        // The channel count is a cached, ~1 Hz reading (housekeeping) —
+        // re-enumerating the device here (every tick) is pure waste.
+        let wanted = Array(0..<(Self.analogChannels + adatChannelCount))
+        guard !wanted.isEmpty else { stopTap(); return }
+        if tap?.isRunning == true, tapChannels == wanted { return }
+        // The tap actually needs building: only now pay the enumeration.
         guard let dev = AutoGainEngine.findQuartetDevice() else {
             tapError = "the Quartet is not available in Core Audio"
             if isMeasuring { cancelMeasurements(reason: "device unavailable") }
             stopTap()
             return
         }
-        refreshChannelCount()
-        let wanted = Array(0..<(Self.analogChannels + adatChannelCount))
-        guard !wanted.isEmpty else { stopTap(); return }
-        if tap?.isRunning == true, tapChannels == wanted { return }
         tap?.stop()
         tap = nil
         tapChannels = []

@@ -110,9 +110,12 @@ final class QuartetPresence {
         }
     }
 
-    /// Safety net: cheap authoritative scan every 2 s.
+    /// Safety net: cheap authoritative scan, far apart — the IOKit
+    /// notifications handle real-time detection; this only catches a
+    /// missed notification. 30 s keeps the wakeup cost negligible while
+    /// staying far inside any plausible "missed notification" window.
     private func startPolling() {
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { [weak self] _ in
             self?.update()
         }
     }

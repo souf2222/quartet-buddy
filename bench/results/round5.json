@@ -1,0 +1,64 @@
+{
+  "tag": "round5",
+  "bundle": "/Users/soufiane/GitHub/quartet-buddy/QuartetBuddy/build/Quartet Buddy.app",
+  "git_sha": "5d89086",
+  "git_dirty": true,
+  "tree_sha": "44d9bacc4a0c",
+  "bundle_sha": "775f63a0b2e5",
+  "bundle_mtime": "2026-12-01T08:38:09",
+  "newest_source_mtime": "2026-12-01T08:30:47",
+  "stale_build": false,
+  "version": "0.3",
+  "cold_launch_ms": 210.8,
+  "insert_ready_ms": 563.3,
+  "warm_cpu_pct": 3.55,
+  "warm_cpu_median": 3.5,
+  "warm_cpu_samples": [
+    0.0,
+    2.7,
+    3.5,
+    3.5,
+    4.5
+  ],
+  "warm_cpu_honest_samples": [
+    2.7,
+    3.5,
+    3.5,
+    4.5
+  ],
+  "warm_rss_mb": 86.359375,
+  "warm_rss_peak_mb": 86.4,
+  "window_cpu_pct": 5.825,
+  "window_cpu_median": 6.3,
+  "window_cpu_samples": [
+    0.0,
+    4.6,
+    6.3,
+    6.6,
+    5.8
+  ],
+  "window_cpu_honest_samples": [
+    4.6,
+    6.3,
+    6.6,
+    5.8
+  ],
+  "window_rss_mb": 123.6875,
+  "window_rss_peak_mb": 127.2,
+  "post_window_cpu_pct": 3.75,
+  "post_window_cpu_median": 3.6,
+  "post_window_cpu_samples": [
+    0.0,
+    2.9,
+    3.6,
+    3.5,
+    5.0
+  ],
+  "post_window_cpu_honest_samples": [
+    2.9,
+    3.6,
+    3.5,
+    5.0
+  ],
+  "restored": true
+}

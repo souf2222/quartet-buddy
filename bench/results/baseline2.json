@@ -1,0 +1,26 @@
+{
+  "tag": "baseline2",
+  "bundle": "/Users/soufiane/GitHub/quartet-buddy/QuartetBuddy/build/Quartet Buddy.app",
+  "git_sha": "5d89086",
+  "version": "0.3",
+  "cold_launch_ms": 173.6,
+  "warm_cpu_pct": 3.46,
+  "warm_cpu_samples": [
+    0.0,
+    4.5,
+    3.6,
+    3.7,
+    5.5
+  ],
+  "warm_rss_mb": 87.71875,
+  "window_cpu_pct": 6.04,
+  "window_cpu_samples": [
+    0.0,
+    6.0,
+    9.2,
+    7.5,
+    7.5
+  ],
+  "window_rss_mb": 139.015625,
+  "restored": true
+}
