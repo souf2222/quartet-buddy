@@ -345,17 +345,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 11:21:51→57 chain read the REAL -32 dB six seconds after a flap).
     private var syncWork: DispatchWorkItem?
     /// Consecutive dead-recovery steps since the last healthy moment —
-    /// the boot-phase wedge trigger.
+    /// the wedge trigger — a sustained sequence of dead sessions.
     private var deadCycles = 0
-    /// Device RESETS spent on the current power-on cycle (cap 2 — beyond
+    /// Device RESETS spent on the current wedge cycle (cap 2 — beyond
     /// that the wedge is deeper than software can clear; keep polling and
     /// stay honest in the UI).
     private var resetsSpent = 0
-    /// The last presence arrival — the boot phase = ~60 s after it. The
-    /// auto-reset only fires in that window (a mid-session wedge never
-    /// resets automatically: the audio drop must be the user's call — the
-    /// menu's "Reset Quartet (USB)" carries that role).
-    private var lastArrivalAt: Date?
 
     /// Schedule the NEXT chain step. Cancels any pending step — one chain
     /// only, no matter which component asked for it. The 2 s cadence is the
@@ -379,19 +374,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func sessionWentDead() {
         guard quartetPresence.isConnected else { return }
         deadCycles += 1
-        // THE BOOT-PHASE WEDGE SELF-HEAL (Nov 26): still dead after ~4
-        // recovery steps (~10 s) shortly after an arrival → the card's
-        // control plane is WEDGED (every client refused — verified with
-        // the independent probe while the app was quit). Reset +
-        // re-enumerate it from software; the terminate/match pair re-drives
-        // the whole chain. Max 2 resets per power-on cycle.
-        let inBootPhase = lastArrivalAt.map { Date().timeIntervalSince($0) < 60 } ?? false
-        if deadCycles >= 4, inBootPhase, resetsSpent < 2 {
+        // THE WEDGE SELF-HEAL (Nov 26, extended to mid-session): still dead
+        // after ~4 recovery steps (~10 s) → the card's control plane is
+        // WEDGED (every client refused — verified with the independent
+        // probe while the app was quit). Reset + re-enumerate it from
+        // software; the terminate/match pair re-drives the whole chain.
+        // Max 2 resets per wedge cycle (the counters re-arm on health or
+        // a fresh arrival). The audio drops for a few seconds — the same
+        // drop the boot-phase heal makes, now also for a mid-session wedge.
+        if deadCycles >= 4, resetsSpent < 2 {
             deadCycles = 0
             resetsSpent += 1
             syncWork?.cancel()
+            // a fresh throwaway session for the reset call — the dead
+            // handle can't reset the card ("Unable to reset device"), the
+            // close/open pattern is what the manual reset uses
+            directUSB.close()
+            _ = directUSB.open()
             directUSB.resetDevice()
             refreshMenu()
+            // safety re-arm in case the presence notification is missed —
+            // the re-enum drives the chain, but if it doesn't, the app
+            // must not sit in the dead state silently
+            scheduleSync(after: 3) { [weak self] in
+                guard let self, self.quartetPresence.isConnected else { return }
+                guard !self.directUSB.opened else { return }
+                _ = self.ensureDirectUSB()
+            }
             return
         }
         QBLog.log("transport: direct-USB session went dead — recovery step in 2 s")
@@ -408,8 +417,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// The menu's manual reset — the mid-session wedge's cure (the audio
-    /// drop is the user's explicit call there). Also clears the counters.
+    /// The menu's manual reset — the explicit call (the audio drop is the
+    /// user's explicit call there); the mid-session wedge now self-heals
+    /// automatically after ~10 s of confirmed death, so this is a fallback.
+    /// Also clears the counters.
     @objc private func resetQuartetUSB(_ sender: NSMenuItem) {
         QBLog.log("transport: manual Quartet USB reset requested")
         syncWork?.cancel()
@@ -522,6 +533,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refreshMenu()                // the icon/state line follow the real health
         deadCycles = 0               // the card answers again — wedge counters clear
         resetsSpent = 0
+        // the AU insert follows the replug — the insert's own retries give
+        // up inside the boot window, so the card's genuine-ready signal
+        // (the accepted read) re-triggers it
+        if UserDefaults.standard.bool(forKey: "insertEnabled"),
+           !InsertServer.shared.running {
+            InsertServer.shared.start()   // no-op while a build is in flight
+        }
         // Nov 26: zeros that survived the distrust window still get ONE
         // confirmation re-read ~12 s in (the boot window fully passed by
         // then) — if the card was still early-boot at acceptance, the real
@@ -1077,11 +1095,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     guard let self else { return }
                     self.syncWork?.cancel()
                     self.directUSB.close()
-                    // a fresh arrival = a fresh power-on cycle: the wedge
-                    // counters re-arm, and the boot-phase window opens
+                    // a fresh arrival = a fresh wedge cycle: the counters
+                    // re-arm
                     self.deadCycles = 0
                     self.resetsSpent = 0
-                    self.lastArrivalAt = Date()
                     let standalone = self.ensureDirectUSB()
                     if self.glueLaunchDecisionPending {
                         self.glueLaunchDecisionPending = false
@@ -2028,7 +2045,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !deviceUsable() {
             menu.addItem(.separator())
             // Nov 26: the glue daemon is gone from this setup — the manual
-            // recovery is the USB reset (also the mid-session wedge cure)
+            // recovery is the USB reset (the mid-session wedge now self-heals
+            // automatically; this item is the explicit fallback)
             menu.addItem(withTitle: "Reset Quartet (USB)",
                           action: #selector(resetQuartetUSB(_:)), keyEquivalent: "")
         }
@@ -2550,8 +2568,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return 0 }
             return self.selectedOutput == .headphones ? 1 : 0
         }
-        control.readStatusDirect = { [weak self] in self?.directUSB.readStatus() }
-        control.readChangeBitmapDirect = { [weak self] in self?.directUSB.readChangeBitmap() }
         // the sweep's dim/sum read-backs → the app's copies (no glue echo
         // exists offline; the touchscreen's own toggles must reach the
         // menubar checkmarks + the shortcuts' toggle direction)
