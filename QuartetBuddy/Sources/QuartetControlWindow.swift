@@ -2903,10 +2903,6 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
     /// 11.6 offline state: a direct device read for an input —
     /// (input index, bRequest) → the 1-byte value (nil = the read failed).
     var readInputDirect: ((Int, UInt8) -> UInt8?)?
-    /// 11.7: the 7-byte status poll (the change-gate's cheap read).
-    var readStatusDirect: (() -> [UInt8]?)?
-    /// 11.7: the 60-byte change-bitmap (the device's event summary).
-    var readChangeBitmapDirect: (() -> [UInt8]?)?
     /// True when the device is owned by the app's own USB session (the glue
     /// offline) — the controls work without captured path-ids then.
     var isDirectMode: (() -> Bool)?
@@ -3016,10 +3012,9 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
     /// (0x33 gain, 0x35 mute, 0x40 dim, 0x46 sum ×2 monitors). The reads run
     /// CONCURRENTLY (~0.3 s total instead of ~2 s sequential) so hardware
     /// changes track nearly live.
-    /// The last 0x29 status bytes — the change-gate: identical ⇒ the sweep
-    /// is skipped entirely.
-    private var lastStatusBytes: [UInt8] = []
     /// The adaptive poll's clock: the burst window + the last sweep time.
+    /// Idle = one sweep per 0.5 s; a detected change = 0.1 s bursts for
+    /// 1.5 s (tracking fingers), then the decay back.
     private var fastPollUntil = Date.distantPast
     private var lastPollAt = Date.distantPast
 
@@ -3075,6 +3070,10 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
             DispatchQueue.main.async { [weak self] in
                 let changed = self?.applyInputReadBacks(values) ?? false
                 guard changed else { return }   // the idle sweeps don't repaint
+                // a detected change arms the burst: the 0.1 s tick sweeps
+                // for 1.5 s after this one (fingers on the knob!), then
+                // the idle gate takes over again
+                self?.fastPollUntil = Date().addingTimeInterval(1.5)
                 self?.suppressActions = true
                 self?.refresh()
                 self?.suppressActions = false
@@ -3355,15 +3354,18 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         // HARDWARE — front-panel gain/type changes flow back on this cadence
         let directMode = connected && (isDirectMode?() ?? false)
         if directMode, readInputDirect != nil, devicePollTimer == nil {
-            // 11.7 ADAPTIVE: the idle = 0.5 s (the gate = 1 tiny read);
-            // after a detected change = 0.1 s bursts for 1.5 s (tracking
-            // the fingers!), then the decay back. One timer, the logic
-            // in the tick — the CPU stays near zero either way.
+            // 11.7 ADAPTIVE: the idle = one sweep per 0.5 s; after a
+            // detected change = 0.1 s bursts for 1.5 s (tracking the
+            // fingers!), then the decay back. One timer, the logic in the
+            // tick — the device stays at ~12 reads/s when idle.
             devicePollTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
                 guard let self, self.window?.isVisible == true else { return }
                 let now = Date()
                 if now < self.fastPollUntil { self.readInputsFromDevice(); return }
-                if now.timeIntervalSince(self.lastPollAt) >= 0.5 { self.readInputsFromDevice() }
+                if now.timeIntervalSince(self.lastPollAt) >= 0.5 {
+                    self.lastPollAt = now   // idle = one sweep per 0.5 s
+                    self.readInputsFromDevice()
+                }
             }
         } else if !directMode, let t = devicePollTimer {
             t.invalidate(); devicePollTimer = nil
