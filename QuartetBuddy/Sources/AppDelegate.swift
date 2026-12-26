@@ -372,7 +372,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// corpse, reopen, and let the mirror chain read the card's real state
     /// (which re-pins the macOS slider over any boot-window zeros).
     private func sessionWentDead() {
-        guard quartetPresence.isConnected else { return }
+        guard quartetPresence.isConnected else {
+            // A flap gap: the death fired while the presence scan momentarily
+            // said "gone". Dropping it here would strand the session — the
+            // `dead` flag is sticky per session, so no later failure re-fires
+            // onSessionDead. Re-check once: if the card is back and the
+            // session is still unproven, recover from there.
+            scheduleSync { [weak self] in
+                guard let self, self.quartetPresence.isConnected else { return }
+                guard self.directUSB.opened, !self.directUSB.healthy else { return }
+                self.directUSB.close()
+                _ = self.ensureDirectUSB()
+            }
+            return
+        }
         deadCycles += 1
         // THE WEDGE SELF-HEAL (Nov 26, extended to mid-session): still dead
         // after ~4 recovery steps (~10 s) → the card's control plane is
@@ -391,15 +404,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // close/open pattern is what the manual reset uses
             directUSB.close()
             _ = directUSB.open()
-            directUSB.resetDevice()
+            let resetLanded = directUSB.resetDevice()
             refreshMenu()
             // safety re-arm in case the presence notification is missed —
             // the re-enum drives the chain, but if it doesn't, the app
-            // must not sit in the dead state silently
+            // must not sit in the dead state silently. The throwaway
+            // session above is still OPEN, so a "!opened" guard would make
+            // this a no-op — exactly what stranded the app after a failed
+            // reset ("Unable to reset device"). Close it and reopen
+            // fresh unless a proven-healthy session already replaced it.
             scheduleSync(after: 3) { [weak self] in
                 guard let self, self.quartetPresence.isConnected else { return }
-                guard !self.directUSB.opened else { return }
+                guard !(self.directUSB.opened && self.directUSB.healthy) else { return }
+                self.directUSB.close()
                 _ = self.ensureDirectUSB()
+                if !resetLanded {
+                    QBLog.log("transport: reset did not land — fresh session opened instead")
+                }
             }
             return
         }
@@ -431,10 +452,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // it, and the terminate/match pair re-drives the chain after
         _ = directUSB.open()
         directUSB.resetDevice()
-        // safety re-arm in case a presence notification is missed
+        // safety re-arm in case a presence notification is missed — same
+        // trap as the automatic reset: the throwaway session is still
+        // open, so close it before reopening fresh.
         scheduleSync(after: 3) { [weak self] in
             guard let self, self.quartetPresence.isConnected else { return }
-            guard !self.directUSB.opened else { return }
+            guard !(self.directUSB.opened && self.directUSB.healthy) else { return }
+            self.directUSB.close()
             _ = self.ensureDirectUSB()
         }
         refreshMenu()
