@@ -176,15 +176,6 @@ final class AdatGainEngine {
     var isMeasuring: Bool { !since.isEmpty }
     private var measuringChannels: [Int] { since.keys.sorted() }
 
-    /// True when at least one channel carries a presentable result.
-    var hasAnyResult: Bool {
-        statuses.contains { s in
-            if case .idle = s { return false }
-            if case .measuring = s { return false }
-            return true
-        }
-    }
-
     // MARK: per-channel names (app-side only; Settings ▸ Channel Names)
 
     static func adatName(_ i: Int) -> String {
@@ -231,31 +222,11 @@ final class AdatGainEngine {
         return Date().timeIntervalSince(t) < 1.0
     }
 
-    /// The meter's peak marker: the running calibration peak while a
-    /// measurement runs, else the frozen reference peak.
-    func peakFraction(_ channel: Int) -> Double? {
-        let db: Double?
-        if since[channel] != nil, let p = calPeak[channel] {
-            db = 20 * log10(max(p, 1e-12))
-        } else {
-            db = measuredPeak[channel]
-        }
-        return db.map { Self.levelFraction(dbfs: $0) }
-    }
-
-    func measuredPeakDB(_ ch: Int) -> Double? { measuredPeak[ch] }
-
     func isMeasuringChannel(_ ch: Int) -> Bool { since[ch] != nil }
 
     func remaining(_ channel: Int) -> Double? {
         guard let start = since[channel] else { return nil }
         return max(0, Self.durationSeconds - Date().timeIntervalSince(start))
-    }
-
-    func overallRemaining() -> Double? {
-        since.values.map {
-            max(0, Self.durationSeconds - Date().timeIntervalSince($0))
-        }.min()
     }
 
     func channelAvailable(_ i: Int) -> Bool { i < adatChannelCount }
@@ -349,7 +320,7 @@ final class AdatGainEngine {
             measurementSampleRate = InsertServer.deviceSampleRate()
         }
         if measurementDevice == 0 {
-            measurementDevice = AutoGainEngine.findQuartetDevice() ?? 0
+            measurementDevice = DeviceLookup.findQuartet() ?? 0
         }
     }
 
@@ -427,7 +398,7 @@ final class AdatGainEngine {
         slowTick += 1
         if slowTick >= 10 {
             slowTick = 0
-            housekeeping()
+            refreshChannelCount()
             stabilityWatchdog()
         }
 
@@ -546,7 +517,7 @@ final class AdatGainEngine {
             measurementDevice = 0
             return
         }
-        let dev = AutoGainEngine.findQuartetDevice() ?? 0
+        let dev = DeviceLookup.findQuartet() ?? 0
         if measurementDevice != 0, dev != measurementDevice {
             cancelMeasurements(reason: "device changed")
             stopTap()
@@ -559,7 +530,7 @@ final class AdatGainEngine {
     /// with the sample rate/SMUX and the lightpipe. Results on a
     /// channel that left the stream are invalidated.
     func refreshChannelCount() {
-        guard let dev = AutoGainEngine.findQuartetDevice(),
+        guard let dev = DeviceLookup.findQuartet(),
               let rate = InsertServer.deviceSampleRate(), rate > 0 else {
             if adatChannelCount != 0 {
                 adatChannelCount = 0
@@ -577,10 +548,6 @@ final class AdatGainEngine {
         }
     }
 
-    private func housekeeping() {
-        refreshChannelCount()
-    }
-
     // MARK: tap management (the SHARED metering IOProc)
 
     private func ensureTap() {
@@ -590,7 +557,7 @@ final class AdatGainEngine {
         guard !wanted.isEmpty else { stopTap(); return }
         if tap?.isRunning == true, tapChannels == wanted { return }
         // The tap actually needs building: only now pay the enumeration.
-        guard let dev = AutoGainEngine.findQuartetDevice() else {
+        guard let dev = DeviceLookup.findQuartet() else {
             tapError = "the Quartet is not available in Core Audio"
             if isMeasuring { cancelMeasurements(reason: "device unavailable") }
             stopTap()

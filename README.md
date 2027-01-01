@@ -70,8 +70,8 @@ front-panel pad assignments:
 | **Touchscreen prefs** | Settings ▸ Quartet ▸ Controls drives the unit's front-panel touchscreen preferences: meter peak hold, overload hold, and lock home screen — live registers, verified against the touchscreen itself. |
 | **Front-panel pads** | Settings ▸ Quartet ▸ Controls remaps the unit's A / B / C touchpads and the encoder push — written **once, straight to the unit's flash** (the assignments survive reboots, power cycles, and moving the unit between computers). The pads' menu = Mute / Dim / Sum to Mono (Speaker/Headphone/All), Clear Meters, Engage Speaker Set 1/2/3; **the toggles are encoder-only** (the device's pad enum doesn't carry them), so the encoder gets its own restricted menu — Mute Speaker/Headphone/All + Toggle Mute Speaker/HP — exactly like Apogee Control 2's. |
 | **Device buffer** | Settings ▸ Audio sets the Quartet's CoreAudio IO buffer (32…4096 frames) — the tree's `preferredBufferSize` is a daemon preference that never reaches the HAL (verified), so this writes the device property directly like the sample-rate selector. |
-| **Connection awareness** | The menubar icon greys out when the Quartet isn't connected (USB-level detection, instant plug/unplug), and the Quartet Control window flags what's unreachable ("Quartet Not Connected" / "Glue Offline"). |
-| **Quick-control panel** | An optional floating, titlebar-free strip with the essentials — monitor knobs with their M/D/∑ chips, talkback and mute-all tiles — toggled by a configurable global hotkey (default ⌥C). Clicking the menubar Apogee logo toggles the full Quartet Control window; ⌘P pins/unpins it while it's focused. All keyboard shortcuts are configurable in Settings ▸ Shortcuts. |
+| **Connection awareness** | The menubar icon greys out when the Quartet isn't connected (USB-level detection, instant plug/unplug), and the status line reports one of "Quartet Not Connected", "Quartet Starting…", "Quartet Connected (direct USB)", or "Quartet Connected". |
+| **Control window & shortcuts** | Clicking the menubar Apogee logo toggles the full Quartet Control window; ⌘P pins/unpins it while it's focused. All keyboard shortcuts are configurable in Settings ▸ Shortcuts. |
 
 No media keys are ever intercepted — macOS handles the volume keys and F10
 natively, on whatever device is the current output (your MacBook speakers
@@ -121,12 +121,11 @@ the app re-registers itself automatically on the next launch.
 - **AU insert:** Settings ▸ Plug-ins ▸ *Plug-in insert active* turns the
   insert on; routing and the processing slots live in the Quartet Control
   window's **Outputs & Routing** section.
-- **New Quartet:** plug it in and the **setup wizard opens by itself**.
-  Path-ids are hashed per device serial, so
-  each physical Quartet needs its ids captured once: follow 5 steps (move the
-  Main Out fader, the HP fader, toggle each mute, toggle dim) — the wizard
-  listens to the glue stream, captures each id live and saves it to
-  preferences. No code change, no Terminal needed.
+- **New Quartet:** plug it in and it just works — no setup wizard and
+  nothing to capture. Path-ids are computed from the device serial using
+  a Java31 string hash (`PathIds` in `AppDelegate.swift`; see
+  [`docs/protocol-notes.md`](docs/protocol-notes.md)), so every Quartet
+  works out of the box.
 - **Talkback:** *Turn Talkback On* to test, then record the *Talkback Hotkey*
   and/or *MIDI Button → Learn…* (press a button on your keyboard)
 - **MIDI mode:** *Toggle* (press = on/off) or *Momentary* (hold to talk)
@@ -201,25 +200,32 @@ volume + mute keys ──► macOS (native, untouched) ──► OS "Quartet" vo
                           OS control changes ─────────────┘  │ hardware state
                           (applied to fader/mute)           │ (copied onto the
                                                            ▼  OS controls)
-                              ApogeeGlue IPC  ──►  ApogeeGlue daemon ──► Quartet
-                              (TCP localhost)         ▲
-switch/talkback hotkey ──► RegisterEventHotKey ──────┤
+              ┌──────────────────────────────────────────────┐
+              │  primary: DirectUSBClient (IOUSBHostDevice)   │
+              │  vendor control transfers, endpoint 0         │
+              │  optional fallback: ApogeeGlue IPC (TCP)      │
+              └──────────────┬───────────────────────────────┘
+                             ▼
+                           Quartet
+switch/talkback hotkey ──► RegisterEventHotKey ──────┐
 MIDI keyboard ──► CoreMIDI ("Quartet" source) ────────┘
 ```
 
 The OS "Quartet" volume + mute controls are display-only (the driver never
 applies them to the audio), so `OSVolumeMirror` bridges them: OS control
-changes are written to the real hardware through ApogeeGlue, and hardware
-changes (from Apogee Control 2, the touchscreen, key presses) are copied
-back onto the OS controls.
+changes are written to the real hardware, and hardware changes (from the
+touchscreen, key presses) are copied back onto the OS controls.
 
-Quartet Buddy connects to ApogeeGlue like the official apps do and speaks its
-protocol: JUCE framing (magic `F2B49E2C`), the custom ValueTreeSyncProtocol
+The app uses **two transports**, both implemented in `AppDelegate`:
+direct USB is primary — `DirectUSBClient` (`IOUSBHostDevice`) issues
+vendor control transfers directly to the Quartet, no Apogee software
+needed — and ApogeeGlue is an optional fallback, used when the daemon
+is present. The Glue path speaks the protocol the official apps use:
+JUCE framing (magic `F2B49E2C`), the custom ValueTreeSyncProtocol
 records (checksum-fold codec, `setProperty` messages with 4-byte path-ids),
 and the gzip'd JUCE ValueTree binary stream used for full-tree sync. All of
 it is documented in [`docs/protocol-notes.md`](docs/protocol-notes.md) and
-reimplemented in `QuartetBuddy/Sources/GlueProtocol.swift`. Both read and
-write paths were verified against the live daemon.
+reimplemented in `QuartetBuddy/Sources/GlueProtocol.swift`. The glue read and write paths were verified against the live daemon.
 
 ## Repo layout
 
@@ -253,12 +259,10 @@ QuartetBuddy/build.sh        build + sign + bundle
 
 ## Notes & limitations
 
-- Path-ids in `PathIds` are a hash of the property path **including the
-  device serial** — every physical Quartet has its own table. Two units are
-  captured in code (`quartet1528B15CEE547FA`, `quartet15819153CE0E077`);
-  any **other** Quartet auto-opens the built-in **setup wizard**
-  (*Setup New Quartet…*) — 5 guided steps, ids captured from the live glue
-  stream and saved to preferences. No rebuild needed.
+- Path-ids in `PathIds` are computed from the property path **including the
+  device serial** using a Java31 string hash — every physical Quartet's
+  ids are derived from its serial, so no per-unit capture, setup wizard,
+  or rebuild is needed; any Quartet works out of the box.
 - An Apogee software update could change the protocol; the app shows the
   offline state and the debug log tells you where it broke. The protocol
   notes contain everything needed to re-crack it.

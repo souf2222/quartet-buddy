@@ -184,10 +184,6 @@ enum ShortcutAction: String, CaseIterable {
         }
     }
 
-    /// True when the action may be bound globally. Everything can — the
-    /// app-only defaults above are proposals, and the user decides per row.
-    var allowGlobal: Bool { true }
-
     /// Proposed default scope (the ☑ column in the design).
     var defaultGlobal: Bool {
         switch self {
@@ -262,7 +258,6 @@ final class ShortcutManager {
     /// that still holds its PREVIOUS-version default to the new default
     /// (bindings the user changed themselves are left alone).
     private static let defaultsVersion = 2
-    private static let defaultsVersionKey = "shortcutDefaultsVersion"
 
     /// The DESIGNED defaults of version 1 — the layout before the Oct 26
     /// 2026 reshuffle (outputs ⌘1–4, inputs ⌥1–4, bank toggle ⇧⌘A, no
@@ -286,17 +281,17 @@ final class ShortcutManager {
     /// default (unbinding where the new default is nil). A binding the
     /// user edited — anything but the untouched default — survives.
     static func migrateDefaultsIfNeeded(_ bindings: inout [ShortcutAction: Binding]) {
-        if UserDefaults.standard.integer(forKey: defaultsVersionKey) >= defaultsVersion { return }
+        if UserDefaults.standard.integer(forKey: UserDefaultsKeys.shortcutDefaultsVersion) >= defaultsVersion { return }
         for action in ShortcutAction.allCases {
             guard let old = v1DefaultCombo(action) else { continue }
             guard let binding = bindings[action], binding.combo == old else { continue }
             if let new = action.defaultCombo {
-                bindings[action] = Binding(combo: new, isGlobal: binding.isGlobal && action.allowGlobal)
+                bindings[action] = Binding(combo: new, isGlobal: binding.isGlobal)
             } else {
                 bindings[action] = nil
             }
         }
-        UserDefaults.standard.set(defaultsVersion, forKey: defaultsVersionKey)
+        UserDefaults.standard.set(defaultsVersion, forKey: UserDefaultsKeys.shortcutDefaultsVersion)
     }
 
     /// One persisted binding: the combination + whether it is global.
@@ -313,7 +308,6 @@ final class ShortcutManager {
 
     private var managers: [ShortcutAction: HotKeyManager] = [:]
     private static let signature: OSType = 0x51425348   // 'QBSH'
-    private static let defaultsKey = "shortcutBindings"
 
     // MARK: - Steps (adjusted in Shortcuts settings)
 
@@ -337,9 +331,9 @@ final class ShortcutManager {
     /// "Enable global shortcuts" — unchecking it unregisters every global
     /// hotkey (app-only bindings keep working while Quartet Control is key).
     var globalEnabled: Bool {
-        get { UserDefaults.standard.object(forKey: "globalShortcutsEnabled") as? Bool ?? true }
+        get { UserDefaults.standard.object(forKey: UserDefaultsKeys.globalShortcutsEnabled) as? Bool ?? true }
         set {
-            UserDefaults.standard.set(newValue, forKey: "globalShortcutsEnabled")
+            UserDefaults.standard.set(newValue, forKey: UserDefaultsKeys.globalShortcutsEnabled)
             registerAll()
         }
     }
@@ -373,7 +367,7 @@ final class ShortcutManager {
         let displaced = combo.flatMap { conflict(for: $0, excluding: action) }
         managers[action]?.unregister()
         if let combo {
-            bindings[action] = Binding(combo: combo, isGlobal: isGlobal && action.allowGlobal)
+            bindings[action] = Binding(combo: combo, isGlobal: isGlobal)
             if bindings[action]!.isGlobal && globalEnabled {
                 manager(for: action).register(combo)
             }
@@ -404,7 +398,7 @@ final class ShortcutManager {
         bindings = [:]
         for action in ShortcutAction.allCases {
             if let combo = action.defaultCombo {
-                bindings[action] = Binding(combo: combo, isGlobal: action.defaultGlobal && action.allowGlobal)
+                bindings[action] = Binding(combo: combo, isGlobal: action.defaultGlobal)
             }
         }
         registerAll()
@@ -433,7 +427,7 @@ final class ShortcutManager {
     // MARK: - Persistence
 
     private func load() {
-        if let data = UserDefaults.standard.data(forKey: Self.defaultsKey),
+        if let data = UserDefaults.standard.data(forKey: UserDefaultsKeys.shortcutBindings),
            let saved = try? JSONDecoder().decode([String: Binding].self, from: data) {
             for (key, binding) in saved {
                 if let action = ShortcutAction(rawValue: key) { bindings[action] = binding }
@@ -450,7 +444,7 @@ final class ShortcutManager {
                 if let combo = action.defaultCombo,
                    conflict(for: combo, excluding: action) == nil {
                     bindings[action] = Binding(combo: combo,
-                                                isGlobal: action.defaultGlobal && action.allowGlobal)
+                                                isGlobal: action.defaultGlobal)
                 }
             }
             persist()
@@ -465,7 +459,7 @@ final class ShortcutManager {
         let saved = Dictionary(uniqueKeysWithValues:
             bindings.map { ($0.key.rawValue, $0.value) })
         if let data = try? JSONEncoder().encode(saved) {
-            UserDefaults.standard.set(data, forKey: Self.defaultsKey)
+            UserDefaults.standard.set(data, forKey: UserDefaultsKeys.shortcutBindings)
         }
     }
 }

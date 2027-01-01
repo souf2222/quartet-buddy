@@ -5,14 +5,10 @@ import Compression
 
 enum VTSType: UInt8 {
     case getEntireTree = 1
-    case setTree = 2
     case setProperty = 3
-    case deleteItem = 4
     case setEntireTree = 6
     case command = 7
     case meterData = 8
-    case setIndexedPaths = 9
-    case childOrderChanged = 10
 }
 
 struct VTSRecord {
@@ -27,10 +23,6 @@ enum GlueProtocol {
     static let candidatePorts: [UInt16] = [53435, 61367, 4677, 24110, 36218, 18140, 6414]
 
     // MARK: checksum fold
-
-    private static func s8(_ x: UInt32) -> Int32 {
-        Int32(truncatingIfNeeded: x)  // sign of low byte via Int8 cast below
-    }
 
     /// The F() transform (verified against 2754 captured frames).
     static func F(_ x: UInt32) -> UInt8 {
@@ -133,27 +125,6 @@ enum GlueProtocol {
         out.appendLE(UInt32(payload.count))
         out.append(payload)
         return out
-    }
-
-    static func unwrapJuce(_ data: Data) -> [Data] {
-        var frames = [Data]()
-        var idx = data.startIndex
-        while data.distance(from: idx, to: data.endIndex) >= 8 {
-            let magic: UInt32 = data.readLE(at: idx)
-            guard magic == juceMagic else {
-                idx = data.index(after: idx)
-                continue
-            }
-            let frameLen: UInt32 = data.readLE(at: data.index(idx, offsetBy: 4))
-            let len = Int(frameLen)
-            let bodyStart = data.index(idx, offsetBy: 8)
-            guard len <= 64 * 1024 * 1024,
-                  data.distance(from: bodyStart, to: data.endIndex) >= len else { break }
-            let bodyEnd = data.index(bodyStart, offsetBy: len)
-            frames.append(data.subdata(in: bodyStart..<bodyEnd))
-            idx = bodyEnd
-        }
-        return frames
     }
 
     // MARK: setProperty payloads

@@ -135,7 +135,6 @@ enum GGTheme {
     static let amber = hex("B99A00")
     /// Red — 48V engaged, clipping warnings, errors.
     static let red = hex("CE3548")
-    static let warning = red
 
     // State colors with FIXED meanings across every view:
     /// MUSTARD — solo engaged (mixer S).
@@ -160,17 +159,6 @@ enum GGTheme {
     /// Near-black label ON flat accent fills (dark enough to read on
     /// the red and mustard fills; readable on the blue).
     static let darkText = hex("141513")
-
-    // Sample-rate readout (monitor-bar selector) — a compact numeric
-    // instrument display.
-    /// The selector's flat charcoal container (legacy).
-    static let sampleFill = hex("2B2C29")
-    /// The readout's recessed numeric well — darker than the panel.
-    static let sampleReadoutFill = inset
-    /// The primary readout text — warm off-white.
-    static let sampleValue = hex("ECEDE9")
-    /// The unit ("Hz") — muted, less dominant than the number.
-    static let sampleUnit = hex("A4A69F")
 
     // Level-meter markers:
     /// Medium blue — the Auto Gain target marker on the input meters.
@@ -245,7 +233,6 @@ enum GGTheme {
                        blue: CGFloat(rgb & 0xFF) / 255, alpha: 1)
     }
 
-    static let titleFont = NSFont.systemFont(ofSize: 16, weight: .semibold)
     static let sectionFont = NSFont.systemFont(ofSize: 13, weight: .semibold)
     static let nameFont = NSFont.systemFont(ofSize: 13, weight: .medium)
     static let labelFont = NSFont.systemFont(ofSize: 11)
@@ -2888,7 +2875,6 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
     var onWriteDouble: (([UInt8], Double) -> Void)?
     var onWriteBool: (([UInt8], Bool) -> Void)?
     var onWriteInt: (([UInt8], Int32) -> Void)?
-    var onWriteString: (([UInt8], String) -> Void)?
     var onRequestTree: (() -> Void)?
     var isGlueConnected: (() -> Bool)?
     /// Nov 26: the Quartet's USB presence INDEPENDENT of usability — the
@@ -2942,13 +2928,6 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
     var onTalkback: ((Bool) -> Void)?
     var talkbackState: (() -> Bool)?
 
-    // MARK: quick-control panel plumbing (see QuickControlPanel.swift)
-
-    /// Which of a monitor output's toggles the quick panel flips.
-    enum QuickMonitorToggle { case mute, dim, sum }
-    /// Fired at the end of every refresh() — the quick panel re-syncs its
-    /// knobs, chips and markers from the live state.
-    var onRefreshed: (() -> Void)?
     /// Fired when a monitor fader's gain changes via the hardware sweep —
     /// (slot 0/1, the level in dB). Lets the app keep its state truthful
     /// (the menu, the volume binding's driver-push classification).
@@ -2957,51 +2936,6 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
     /// (slot 0/1, bRequest 0x40/0x46, the new value). The app's own dim/sum
     /// copies have no glue echo to ride offline, so the sweep is their truth.
     var onMonitorFlag: ((Int, UInt8, Bool) -> Void)?
-    /// The monitor outputs' live state (gain/mute/dim/sum ×2) — read by
-    /// the quick panel; the bar's own knobs keep their state privately.
-    func monitorStates() -> [MonitorState] { monitors }
-    /// A quick-panel monitor toggle (mute / dim / sum) — the same write
-    /// path the bar's chips use, with the same guards.
-    func quickSetMonitor(_ o: Int, _ which: QuickMonitorToggle, _ on: Bool) {
-        guard !isLearning else { return }
-        let t = PathIds.active
-        let id: [UInt8]?
-        // dim/sum's device registers — the direct-mode write when the glue
-        // path-id doesn't exist (offline, no serial to compute it from)
-        let reg: UInt8?
-        switch which {
-        case .mute: id = o == 0 ? t.hwout0Mute : t.hwout1Mute; reg = nil
-        case .dim:  id = o == 0 ? t.hwout0Dim : t.hwout1Dim;   reg = 0x40
-        case .sum:  id = o == 0 ? t.hwout0Sum : t.hwout1Sum;   reg = 0x46
-        }
-        if let id, !id.isEmpty {
-            onWriteBool?(id, on)
-        } else if let reg, isDirectMode?() == true,
-                  onDirectOutputFlag?(reg, o, on) == true {
-            // register-backed dim/sum — no path-id exists offline
-        } else {
-            return
-        }
-        if case .mute = which { monitors[o].mute = on }
-        if case .dim = which { monitors[o].dim = on }
-        if case .sum = which { monitors[o].sum = on }
-        refresh()
-    }
-    /// The quick panel's mute-all — same semantics as the bar's tile:
-    /// not all-muted → mute both; all-muted → unmute both.
-    func quickToggleMuteAll() {
-        guard !isLearning else { return }
-        let t = PathIds.active
-        let bothMuted = (monitors[0].mute ?? false) && (monitors[1].mute ?? false)
-        let target = !bothMuted
-        for o in 0..<2 {
-            let id = o == 0 ? t.hwout0Mute : t.hwout1Mute
-            guard !id.isEmpty else { continue }
-            onWriteBool?(id, target)
-            monitors[o].mute = target
-        }
-        refresh()
-    }
     /// The connected interface's name, for the title-bar subtitle.
     var interfaceName: String = "Apogee Quartet"
 
@@ -3628,8 +3562,6 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         updateFeedback(connected: connected, insertLive: live)
         // NOTE: no geometry work here — resizing during a refresh cancels
         // slider drags mid-flight. The window's size is the user's.
-        // The quick panel re-syncs from the same state (it re-reads).
-        onRefreshed?()
     }
 
     /// The footer's feedback strip: [dot] [message] — progress/time only
@@ -4639,31 +4571,6 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         return row
     }
 
-    /// A compact "Label [popup]" control pair for section headers.
-    private func popupLabel(_ label: String, items: [(String, Any)],
-                            action: Selector) -> NSView {
-        let l = NSTextField(labelWithString: label)
-        l.font = GGTheme.labelFont
-        l.textColor = GGTheme.softGray
-        let p = NSPopUpButton()
-        p.target = self
-        p.action = action
-        p.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-        p.controlSize = .small
-        for (title, obj) in items {
-            p.addItem(withTitle: title)
-            p.lastItem?.representedObject = obj
-        }
-        if let first = items.first, let v = first.1 as? Double {
-            for item in p.itemArray where (item.representedObject as? Double) == v { p.select(item); break }
-        }
-        p.autoenablesItems = true
-        let pair = NSStackView(views: [l, p])
-        pair.spacing = 6
-        pair.alignment = .centerY
-        return pair
-    }
-
     // MARK: input cards
 
     /// One horizontal strip of four equal channel panels separated by
@@ -5205,8 +5112,8 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
 
     /// The persisted bank selection (0 = analog, 1 = ADAT).
     private var inputsBank: Int {
-        get { UserDefaults.standard.integer(forKey: "inputsBankPinned") == 1 ? 1 : 0 }
-        set { UserDefaults.standard.set(newValue, forKey: "inputsBankPinned") }
+        get { UserDefaults.standard.integer(forKey: UserDefaultsKeys.inputsBankPinned) == 1 ? 1 : 0 }
+        set { UserDefaults.standard.set(newValue, forKey: UserDefaultsKeys.inputsBankPinned) }
     }
 
     /// QB_AUTO_ASSIST harness: press the REAL bank button, exactly like
@@ -6639,23 +6546,15 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         }
     }
 
-    private func selectPopup(_ p: NSPopUpButton, value: Int) {
-        for item in p.itemArray where (item.representedObject as? Int) == value {
-            p.select(item)
-            return
-        }
-    }
-
     private func findTyped(_ node: [String: Any], _ type: String) -> [String: Any]? {
         GlueClient.findNode(in: node, type: type)
     }
 
     private func parseDB(_ s: String) -> Double? {
-        var t = s.replacingOccurrences(of: "dB", with: "")
+        let t = s.replacingOccurrences(of: "dB", with: "")
             .replacingOccurrences(of: "\u{2212}", with: "-")
             .replacingOccurrences(of: "+", with: "")
             .trimmingCharacters(in: .whitespaces)
-        if t.hasPrefix("+") { t.removeFirst() }
         return Double(t.split(separator: " ").first ?? "")
     }
 
@@ -6688,16 +6587,6 @@ private extension Data {
             v = (v << 8) | UInt32(self[startIndex + i])
         }
         return Int32(bitPattern: v)
-    }
-}
-
-private extension NSPopUpButton {
-    /// Index of the item whose representedObject == value, or nil.
-    func indexOfItem(withObjectValue value: String) -> Int? {
-        for (i, item) in itemArray.enumerated() where item.representedObject as? String == value {
-            return i
-        }
-        return nil
     }
 }
 

@@ -172,8 +172,8 @@ Examples (all verified live):
 | `/Apps/Apogee Talkback helper/Talkback/talkbackOn` | `8f 0a 6a 00` |
 
 Cracked offline from 22 live-captured pairs across two physical units
-(`tools/crack_id_hash.py` — 1008 path templates × 31 hash functions, only
-java31 over `/dev/<serial>/…` little-endian matched all 22), then
+(the offline hash-search script is not kept in the repo — 1008 path templates × 31 hash functions, only
+java31 over `/dev/<serial>/…` little-endian matched all 22; the formula is reimplemented in `PathIds.hash` (AppDelegate.swift)), then
 live-verified by writing a never-captured id
 (`/dev/<serial>/hwin/hwin2/softLimit` → `2d 86 37 ce`) and watching the
 tree change. Consequences:

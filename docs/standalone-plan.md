@@ -1,5 +1,7 @@
 # Standalone Quartet Buddy — direct-USB plan
 
+> **Status: shipped.** This was a historical research plan. The direct-USB transport it proposed now ships in the app: `QuartetBuddy/Sources/DirectUSBClient.swift` (via `AppDelegate.ensureDirectUSB`). The plan below is kept for its research record.
+
 Goal: Quartet Buddy works with **only itself installed** — no Apogee Control 2,
 no ApogeeGlue daemon, no Apogee kext. Bluetooth-style nothing; the app talks to
 the Quartet directly over USB from user space.
@@ -133,7 +135,7 @@ Required when glue is absent (features to re-home):
    * `list` — enumerate VID/PID 0x0C60:0x0014 HID devices, dump properties +
      registry interface descriptors (usage pages, report sizes, endpoints).
    * `monitor` — passive input-report tap with timestamps → JSONL at
-     `tools/captures/hid-*.jsonl` for `capture_analyzer.py`.
+     `tools/captures/hid-*.jsonl` (historical probe output — not kept in the repo) for `capture_analyzer.py`.
    * Optional `send <hex>` for controlled write experiments (manual use).
 3. **Decode pass** — card connected + Glue running, passive co-listen:
    * touchscreen/encoder actions → inbound packets → action→packet table;
@@ -828,7 +830,7 @@ the read sweep = {0x34,0x36}×4, the type popup's offline fallback
 4. then 11.7's final pass: the README + the uninstall guide for the users
 
 ### Interposer status: infrastructure proven; the blocker was a race
-**The in-process shim works** (`tools/usbsniff.c` → `usbsniff.dylib`):
+**The in-process shim works** (`tools/usbsniff.cpp` → `usbsniff.dylib`):
 * learns the static IOUSBLib vtables by QI-ing its own objects (two-level
   import = the real IOKit, no interpose-map poisoning),
 * a VM scanner swaps the daemon's object vptrs to logging copies (confirmed

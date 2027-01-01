@@ -99,13 +99,11 @@ final class QuartetPresence {
     }
 
     /// Re-scan and flip state if it changed.
-    private func update(quiet: Bool = false) {
+    private func update() {
         let now = Self.scan()
         if now != isConnected {
             isConnected = now
-            if !quiet {
-                QBLog.log("presence: \(now ? "connected" : "disconnected")")
-            }
+            QBLog.log("presence: \(now ? "connected" : "disconnected")")
             onChange?(now)
         }
     }

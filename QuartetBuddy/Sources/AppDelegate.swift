@@ -15,7 +15,7 @@ import ServiceManagement
 // AppDelegate.setupGlue). Path-ids are computed from the hash formula,
 // so every Quartet works out of the box — no setup wizard needed.
 enum PathIds {
-    struct DeviceTable: Codable {
+    struct DeviceTable {
         var hwout0Gain: [UInt8]   // Main Out fader (double)
         var hwout1Gain: [UInt8]   // Headphones fader (double)
         var hwout0Mute: [UInt8]   // Main Out mute (bool)
@@ -137,11 +137,6 @@ enum PathIds {
         return t
     }
 
-    /// True when the connected serial has a usable id table — always, now
-    /// that every table is computed from the hash formula (kept for the
-    /// menu wiring; the serial itself is the only requirement).
-    static var isKnownSerial: Bool { activeSerial != nil }
-
     /// The table for the connected Quartet.
     private(set) static var active = defaultTable
 
@@ -224,12 +219,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// matching, conflicts, defaults (see Shortcuts.swift).
     let shortcuts = ShortcutManager()
     let midi = MidiWatcher()
-    let deviceMonitor = DefaultDeviceMonitor()
     let quartetPresence = QuartetPresence()
     let osSlider = OSVolumeMirror()
 
     var statusItem: NSStatusItem!
-    var menu = NSMenu()
 
     /// Which output the macOS volume/mute binding controls. Defaults to
     /// Main Out on every app launch and Quartet (re)connect — never
@@ -264,10 +257,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var talkbackOn = false
     var talkbackMomentary = false
 
-    /// The mixer register's channel space: 0–11 = the hardware inputs,
-    /// 12/13 = the stereo playback pair (VERIFIED 11/8: the mixer planes
-    /// = wValue 0/1, the FADER gates a channel).
-    static let mixerChannels: [UInt16] = (0...13).map { UInt16($0) }
     /// Hardware dim on the speakers (Out 1‑2), synced from the glue tree.
     var speakerDim = false
     /// Hardware sum/mono on the speakers + dim/sum on the headphones —
@@ -438,32 +427,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// The menu's manual reset — the explicit call (the audio drop is the
-    /// user's explicit call there); the mid-session wedge now self-heals
-    /// automatically after ~10 s of confirmed death, so this is a fallback.
-    /// Also clears the counters.
-    @objc private func resetQuartetUSB(_ sender: NSMenuItem) {
-        QBLog.log("transport: manual Quartet USB reset requested")
-        syncWork?.cancel()
-        directUSB.close()
-        deadCycles = 0
-        resetsSpent = 0
-        // a throwaway session just for the reset call — the re-enum kills
-        // it, and the terminate/match pair re-drives the chain after
-        _ = directUSB.open()
-        directUSB.resetDevice()
-        // safety re-arm in case a presence notification is missed — same
-        // trap as the automatic reset: the throwaway session is still
-        // open, so close it before reopening fresh.
-        scheduleSync(after: 3) { [weak self] in
-            guard let self, self.quartetPresence.isConnected else { return }
-            guard !(self.directUSB.opened && self.directUSB.healthy) else { return }
-            self.directUSB.close()
-            _ = self.ensureDirectUSB()
-        }
-        refreshMenu()
-    }
-
     /// 11.7 THE OFFLINE-BOOT KEY FIX: the mirror's property listener is
     /// armed only inside enforce(), which was only reached via syncMacSlider
     /// gated on gainKnown — and gainKnown came from the daemon's tree, gone
@@ -560,7 +523,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // the AU insert follows the replug — the insert's own retries give
         // up inside the boot window, so the card's genuine-ready signal
         // (the accepted read) re-triggers it
-        if UserDefaults.standard.bool(forKey: "insertEnabled"),
+        if UserDefaults.standard.bool(forKey: UserDefaultsKeys.insertEnabled),
            !InsertServer.shared.running {
             InsertServer.shared.start()   // no-op while a build is in flight
         }
@@ -936,7 +899,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var midiTrigger: MidiWatcher.Trigger? {
         didSet {
             if let midiTrigger, let data = try? JSONEncoder().encode(midiTrigger) {
-                UserDefaults.standard.set(data, forKey: "midiTrigger")
+                UserDefaults.standard.set(data, forKey: UserDefaultsKeys.midiTrigger)
             }
             refreshMenu()
         }
@@ -945,8 +908,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     override init() {
         self.selectedOutput = .mainOut   // default target; never persisted
-        self.talkbackMomentary = UserDefaults.standard.bool(forKey: "momentary")
-        if let data = UserDefaults.standard.data(forKey: "midiTrigger") {
+        self.talkbackMomentary = UserDefaults.standard.bool(forKey: UserDefaultsKeys.talkbackMomentary)
+        if let data = UserDefaults.standard.data(forKey: UserDefaultsKeys.midiTrigger) {
             self.midiTrigger = try? JSONDecoder().decode(MidiWatcher.Trigger.self, from: data)
         }
         super.init()
@@ -961,6 +924,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setupInsert()
         setupSettingsWindow()
         setupConsoleWindow()
+#if DEBUG
         // The talkback ear-test probe: walks the HP→Mixer route candidates
         // with read-backs while the user listens (see runTalkbackProbe — the
         // byte "4" was guessed, never ear-verified).
@@ -1008,6 +972,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 InsertServer.shared.showPluginUI(0)
             }
         }
+#endif
         if ProcessInfo.processInfo.environment["QB_AUTO_OPEN"] == "1" {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
                 QBLog.log("control: AUTO-OPEN debug trigger")
@@ -1024,6 +989,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if control.isVisible { control.toggleShown() }
             }
         }
+#if DEBUG
         if ProcessInfo.processInfo.environment["QB_AUTO_SETTINGS"] == "1" {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
                 QBLog.log("settings: AUTO-OPEN debug trigger")
@@ -1038,7 +1004,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // unpinned auto-hide treats any key shift as "the user
                 // moved on" and closes the panel (and the assistant)
                 QuartetControlController.shared.pinned = true
-                UserDefaults.standard.set(1, forKey: "inputsBankPinned")
+                UserDefaults.standard.set(1, forKey: UserDefaultsKeys.inputsBankPinned)
                 QuartetControlController.shared.show()
                 // the real path is click → refresh → resize; show() alone
                 // doesn't re-fit an already-built window
@@ -1066,7 +1032,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             // (it was hidden at build time)
                             QuartetControlController.shared.dismissAssistant(0)
                             QuartetControlController.shared.pinned = false   // restore the auto-hide default
-                            UserDefaults.standard.set(0, forKey: "inputsBankPinned")
+                            UserDefaults.standard.set(0, forKey: UserDefaultsKeys.inputsBankPinned)
                             QuartetControlController.shared.refresh()
                             // bank switch layout change → the window must shrink
                             // back to the analog content height (top edge pinned)
@@ -1082,7 +1048,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                                         QuartetControlController.shared.dumpWindowSnapshot("/tmp/qb_realpath_analog.png")
                                         // leave the analog bank persisted for the user
-                                        UserDefaults.standard.set(0, forKey: "inputsBankPinned")
+                                        UserDefaults.standard.set(0, forKey: UserDefaultsKeys.inputsBankPinned)
                                     }
                                 }
                             }
@@ -1091,7 +1057,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
-        deviceMonitor.start()
+#endif
         // Nov 26: the stale-handle recovery — see sessionWentDead()
         directUSB.onSessionDead = { [weak self] in self?.sessionWentDead() }
         quartetPresence.onChange = { [weak self] connected in
@@ -1162,7 +1128,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // Control 2) — pull a fresh tree so slider + menu are truth
                 self?.glue.requestTree()
                 // the AU insert follows the (re)connected Quartet
-                if UserDefaults.standard.bool(forKey: "insertEnabled") {
+                if UserDefaults.standard.bool(forKey: UserDefaultsKeys.insertEnabled) {
                     InsertServer.shared.start()
                 }
             } else {
@@ -1319,18 +1285,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         osSlider.start()   // re-bind automatically when the Quartet is replugged
     }
 
-    /// ± dB adjustments (Test menu items). Via writeGain — same rule as
-    /// adjust(_:): no transport = no write = no phantom state.
-    private func adjustGain(by delta: Double) {
-        let target = selectedOutput
-        let new = min(0, max(Self.minDB, (gain[target] ?? 0) + delta))
-        guard writeGain(target, new) else { return }
-        gain[target] = new
-        syncMacSlider()
-        osSlider.noteLevel(new)
-        refreshMenu()
-    }
-
     // MARK: - Talkback
 
     func toggleTalkback() {
@@ -1419,7 +1373,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             InsertServer.shared.setBypassAll(!InsertServer.shared.bypassAll)
         case .toggleInsert:
             let on = !InsertServer.shared.running
-            UserDefaults.standard.set(on, forKey: "insertEnabled")
+            UserDefaults.standard.set(on, forKey: UserDefaultsKeys.insertEnabled)
             InsertServer.shared.setRunning(on)
         case .bypassSelectedOutput: control.shortcutBypassSelectedOutput()
         case .openSelectedPlugin: control.shortcutOpenSelectedPlugin()
@@ -1483,7 +1437,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             //        + the mains dimmed
             //   OFF: the HP's routing restored + the mic muted + the dim off
             let ch = UInt16(max(0, min(11, talkbackSourceInput)))
-            let hpRestore = UserDefaults.standard.object(forKey: "hwout.route.3") as? Int ?? 3
+            let hpRestore = UserDefaults.standard.object(forKey: UserDefaultsKeys.hwoutRoute(3)) as? Int ?? 3
             if on {
                 _ = directUSB.setRawByte(0x53, index: 3, byte: 5)           // the HP → the monitor mix
                     // (EAR-VERIFIED 11/8: byte 5 = music + the raw inputs —
@@ -1512,8 +1466,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The talkback's source input (0-3) — the Settings' picker stores it;
     /// default = input 1.
     var talkbackSourceInput: Int {
-        get { UserDefaults.standard.integer(forKey: "talkback.sourceInput") }
-        set { UserDefaults.standard.set(newValue, forKey: "talkback.sourceInput") }
+        get { UserDefaults.standard.integer(forKey: UserDefaultsKeys.talkbackSourceInput) }
+        set { UserDefaults.standard.set(newValue, forKey: UserDefaultsKeys.talkbackSourceInput) }
     }
 
     // MARK: - The talkback EAR-TEST probe, round 2 (QB_TALKBACK_PROBE=1)
@@ -1530,6 +1484,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// routing family that WAS ear-verified. If the control is silent,
     /// the problem is upstream (the ADAT stream / the source itself).
     /// Then it closes the cell and walks the 0x53 source candidates.
+#if DEBUG
     private func runTalkbackProbe() {
         guard directUSB.opened else {
             QBLog.log("tb-probe: no direct-USB session (device away?) — launch again")
@@ -1597,7 +1552,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             // the restore: the HP route to the app's saved slot, the HP
             // fader + main mute + master + mic channel + the direct cell
-            let hp = UInt8(UserDefaults.standard.object(forKey: "hwout.route.3") as? Int ?? 3)
+            let hp = UInt8(UserDefaults.standard.object(forKey: UserDefaultsKeys.hwoutRoute(3)) as? Int ?? 3)
             _ = directUSB.setRawByte(0x53, index: 3, byte: hp)
             if let v = savedHPGain { _ = directUSB.setRawByte(0x33, index: 1, byte: v) }
             if let v = savedMainMute { _ = directUSB.setRawByte(0x35, index: 0, byte: v) }
@@ -1793,7 +1748,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             // the route: HP → its playback pair (byte 3, no mic) + saved
             _ = self.directUSB.setRawByte(0x53, index: 3, byte: 3)
-            UserDefaults.standard.set(3, forKey: "hwout.route.3")
+            UserDefaults.standard.set(3, forKey: UserDefaultsKeys.hwoutRoute(3))
             let r = self.directUSB.readInput(input: 3, bRequest: 0x53)
             let f4 = self.directUSB.readCell(wValue: 1, index: 4, bRequest: 0x4c)
             QBLog.log("mix-restore: DONE — HP route ← 3 (rb \(r.map { String($0) } ?? "nil")), saved = 3; HP's Optical-1 cell fader rb \(f4.map { String($0) } ?? "nil") = 0 dB (open, but byte 3 carries no inputs)")
@@ -1841,6 +1796,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+#endif
     /// ± dB adjustment on one output (hardware fader, range-clamped).
     /// Via writeGain: no transport = no write = no phantom state (the blind
     /// glue.setDouble used to adopt a level the card never got, and the
@@ -1899,7 +1855,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setupInsert() {
         let server = InsertServer.shared
         server.onStateChange = { [weak self] in self?.refreshMenu() }
-        let enabled = UserDefaults.standard.bool(forKey: "insertEnabled")
+        let enabled = UserDefaults.standard.bool(forKey: UserDefaultsKeys.insertEnabled)
         QBLog.log("insert: launch, insertEnabled=\(enabled)")
         if enabled {
             server.start()
@@ -1910,16 +1866,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func setupMenu() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        // The Apogee logo is now a plain BUTTON: clicking it opens the
-        // Quartet Control window (the window carries everything the old
-        // menubar menu did — no dropdown). The menu object still exists
-        // only as the target of rebuildMenu's tooltip/dot bookkeeping.
+        // The Apogee logo is a plain BUTTON: clicking it toggles the
+        // Quartet Control window (no dropdown menu).
         statusItem.menu = nil
         statusItem?.button?.target = self
         statusItem?.button?.action = #selector(statusClicked(_:))
         statusItem?.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
-        menu.delegate = self
-        rebuildMenu()
+        updateStatusItem()
     }
 
     /// Clicking the menubar Apogee logo — TOGGLE the Quartet Control
@@ -1929,9 +1882,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         QuartetControlController.shared.toggleShown()
     }
 
-    /// Rebuild the menu + menubar state. Coalesced: bursts of state changes
+    /// Refresh the menubar item + windows. Coalesced: bursts of state changes
     /// (slider drags, key repeats, echo + local update for the same event)
-    /// collapse into a single rebuild per runloop turn.
+    /// collapse into a single refresh per runloop turn.
     private var menuRefreshPending = false
 
     private func refreshMenu() {
@@ -1940,7 +1893,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.menuRefreshPending = false
-            self.rebuildMenu()
+            self.updateStatusItem()
             self.settingsWindow.refresh()
             QuartetControlController.shared.refresh()
         }
@@ -1970,9 +1923,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             && directUSB.healthy && gainKnown
     }
 
-    private func rebuildMenu() {
-        menu.removeAllItems()
-
+    private func updateStatusItem() {
         // menubar icon + tooltip — only swap the image when the state flips
         statusItem?.button?.title = ""
         let appActive = deviceUsable()
@@ -1989,108 +1940,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem?.button?.toolTip =
             "Main Out \(String(format: "%.1f", mainGain)) dB · HP \(String(format: "%.1f", hpGain)) dB · Talkback \(talkbackOn ? "on" : "off")"
 
-        // header — name + live connection state
-        menu.addItem(sectionHeader("Quartet Buddy"))
-        let stateLine: String
-        if !quartetPresence.isConnected {
-            stateLine = "Quartet Not Connected"
-        } else if !deviceUsable() {
-            // on the bus but not answering yet — the power-on boot window
-            // (the sync chain keeps probing; this flips to Connected the
-            // moment a transfer lands)
-            stateLine = "Quartet Starting…"
-        } else if glue.state != .connected {
-            stateLine = "Quartet Connected (direct USB)"
-        } else {
-            stateLine = "Quartet Connected"
-        }
-        let stateItem = menu.addItem(withTitle: stateLine, action: nil, keyEquivalent: "")
-        stateItem.isEnabled = false
-
-        menu.addItem(.separator())
-
-        // Control Volume ▸ Speakers / Headphones (the fader binding target)
-        let volItem = menu.addItem(withTitle: "Control Volume", action: nil, keyEquivalent: "")
-        volItem.submenu = NSMenu()
-        for target in OutputTarget.allCases {
-            let item = volItem.submenu!.addItem(withTitle: target.rawValue,
-                                                action: #selector(pickOutput(_:)), keyEquivalent: "")
-            item.representedObject = target.rawValue
-            item.state = target == selectedOutput ? .on : .off
-        }
-
-        // live levels, one line each
-        let server = InsertServer.shared
-        let mainMuted = muted[.mainOut] ?? false
-        let hpMuted = muted[.headphones] ?? false
-        menu.addItem(withTitle: "Speakers\(String(format: "  %.1f dB", mainGain))\(mainMuted ? "  (muted)" : "")",
-                      action: nil, keyEquivalent: "").isEnabled = false
-        menu.addItem(withTitle: "Headphones\(String(format: "  %.1f dB", hpGain))\(hpMuted ? "  (muted)" : "")",
-                      action: nil, keyEquivalent: "").isEnabled = false
-
-        menu.addItem(.separator())
-
-        // mutes + dim (hardware, via ApogeeGlue)
-        let muteMain = menu.addItem(withTitle: "Mute Speakers", action: #selector(toggleMuteTarget(_:)), keyEquivalent: "")
-        muteMain.representedObject = OutputTarget.mainOut.rawValue
-        muteMain.state = mainMuted ? .on : .off
-        applyKeyEquivalent(muteMain, combo: shortcuts.bindings[.speakerMute]?.combo)
-        let muteHP = menu.addItem(withTitle: "Mute Headphones", action: #selector(toggleMuteTarget(_:)), keyEquivalent: "")
-        muteHP.representedObject = OutputTarget.headphones.rawValue
-        muteHP.state = hpMuted ? .on : .off
-        applyKeyEquivalent(muteHP, combo: shortcuts.bindings[.headphoneMute]?.combo)
-        let dimItem = menu.addItem(withTitle: "Dim Speakers", action: #selector(toggleDim(_:)), keyEquivalent: "")
-        dimItem.state = speakerDim ? .on : .off
-        applyKeyEquivalent(dimItem, combo: shortcuts.bindings[.speakerDim]?.combo)
-
-        menu.addItem(.separator())
-
-        // talkback + AU insert + global plug-in bypass
-        let tbTitle = talkbackOn ? "Stop Talkback" : "Start Talkback"
-        let tbItem = menu.addItem(withTitle: tbTitle, action: #selector(talkbackNow(_:)), keyEquivalent: "")
-        applyKeyEquivalent(tbItem, combo: shortcuts.bindings[.talkbackToggle]?.combo)
-        let insertTitle = server.running ? "Stop Plug-in Insert" : "Start Plug-in Insert"
-        let insertItem = menu.addItem(withTitle: insertTitle,
-                                      action: #selector(toggleInsert(_:)), keyEquivalent: "")
-        insertItem.state = server.running ? .on : .off
-        applyKeyEquivalent(insertItem, combo: shortcuts.bindings[.toggleInsert]?.combo)
-        let bypassItem = menu.addItem(withTitle: "Bypass All Plug-ins",
-                                       action: #selector(toggleBypassAll(_:)), keyEquivalent: "")
-        bypassItem.state = server.bypassAll ? .on : .off
-        applyKeyEquivalent(bypassItem, combo: shortcuts.bindings[.bypassAllPlugins]?.combo)
-
-        menu.addItem(.separator())
-
-        // windows
-        menu.addItem(withTitle: "Quartet Control…", action: #selector(openControl(_:)), keyEquivalent: "")
-        menu.addItem(withTitle: "Settings…", action: #selector(openSettings(_:)), keyEquivalent: ",")
-
-        // warnings (only when something needs attention)
-        if !deviceUsable() {
-            menu.addItem(.separator())
-            // Nov 26: the glue daemon is gone from this setup — the manual
-            // recovery is the USB reset (the mid-session wedge now self-heals
-            // automatically; this item is the explicit fallback)
-            menu.addItem(withTitle: "Reset Quartet (USB)",
-                          action: #selector(resetQuartetUSB(_:)), keyEquivalent: "")
-        }
-        if server.running && server.tapSilent {
-            menu.addItem(.separator())
-            menu.addItem(withTitle: "⚠️ Tap silent — allow Quartet Buddy in",
-                          action: nil, keyEquivalent: "").isEnabled = false
-            menu.addItem(withTitle: "System Settings → Privacy → System Audio Recording",
-                          action: #selector(openPrivacySettings(_:)), keyEquivalent: "")
-        }
-        if OSVolumeMirror.volumeControlMissing {
-            menu.addItem(.separator())
-            menu.addItem(withTitle: "⚠️ macOS volume control missing — power-cycle the Quartet",
-                          action: nil, keyEquivalent: "").isEnabled = false
-            menu.addItem(withTitle: "Volume keys are dead until the Quartet is restarted (unplug/replug USB)",
-                          action: nil, keyEquivalent: "").isEnabled = false
-        }
-
-        menu.addItem(.separator())
-        menu.addItem(withTitle: "Quit Quartet Buddy", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     }
 
     // MARK: Talkback indicator (animated red dot over the icon)
@@ -2136,50 +1985,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    // MARK: menu helpers (macOS HIG styling)
-
-    /// Bold section header, like system menubar extras use.
-    private func sectionHeader(_ title: String) -> NSMenuItem {
-        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-        item.attributedTitle = NSAttributedString(
-            string: title,
-            attributes: [.font: NSFont.systemFont(ofSize: 11, weight: .semibold)])
-        item.isEnabled = false
-        return item
-    }
-
-    /// Show a registered hotkey as the item's key equivalent (when printable).
-    private func applyKeyEquivalent(_ item: NSMenuItem, combo: HotKeyManager.Combo?) {
-        guard let combo, let char = HotKeyManager.Combo.plainChar(combo.keyCode) else { return }
-        var mask: NSEvent.ModifierFlags = []
-        if combo.modifiers & UInt32(cmdKey) != 0 { mask.insert(.command) }
-        if combo.modifiers & UInt32(optionKey) != 0 { mask.insert(.option) }
-        if combo.modifiers & UInt32(controlKey) != 0 { mask.insert(.control) }
-        if combo.modifiers & UInt32(shiftKey) != 0 { mask.insert(.shift) }
-        item.keyEquivalent = char.lowercased()
-        item.keyEquivalentModifierMask = mask
-    }
-
-    // MARK: - Actions
-
-    @objc private func pickOutput(_ sender: NSMenuItem) {
-        if let raw = sender.representedObject as? String,
-           let t = OutputTarget(rawValue: raw) {
-            selectedOutput = t
-        }
-    }
-
-    @objc private func clearMidiTrigger(_ sender: NSMenuItem) {
-        midiTrigger = nil
-        UserDefaults.standard.removeObject(forKey: "midiTrigger")
-        refreshMenu()
-    }
-
     // MARK: Launch at login
 
     private var wantsLaunchAtLogin: Bool {
-        get { UserDefaults.standard.bool(forKey: "launchAtLogin") }
-        set { UserDefaults.standard.set(newValue, forKey: "launchAtLogin") }
+        get { UserDefaults.standard.bool(forKey: UserDefaultsKeys.launchAtLogin) }
+        set { UserDefaults.standard.set(newValue, forKey: UserDefaultsKeys.launchAtLogin) }
     }
 
     /// Re-register automatically if the user wants it but the registration
@@ -2194,66 +2004,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc private func toggleLaunchAtLogin(_ sender: NSMenuItem) {
-        let service = SMAppService.mainApp
-        do {
-            if service.status == .enabled {
-                try service.unregister()
-                wantsLaunchAtLogin = false
-                QBLog.log("login item: unregistered")
-            } else {
-                try service.register()
-                wantsLaunchAtLogin = true
-                QBLog.log("login item: registered")
-            }
-        } catch {
-            QBLog.log("login item error: \(error.localizedDescription)")
-        }
-        refreshMenu()
-    }
-
-    @objc private func reconnect(_ sender: NSMenuItem) {
-        glue.connect()
-    }
-
-    @objc private func talkbackNow(_ sender: NSMenuItem) {
-        toggleTalkback()
-    }
-
-    @objc private func toggleMidiMode(_ sender: NSMenuItem) {
-        talkbackMomentary.toggle()
-        UserDefaults.standard.set(talkbackMomentary, forKey: "momentary")
-        refreshMenu()
-    }
-
-    @objc private func learnMIDI(_ sender: NSMenuItem) {
-        learningMidi = true
-        refreshMenu()
-    }
-
     // Shortcut recording lives in the Settings window (Shortcuts pane) —
     // ShortcutManager owns registration and persistence.
-
-    // MARK: - Mute / Dim (hardware, via ApogeeGlue)
-
-    /// Hardware mute per output target (Speakers / Headphones).
-    @objc private func toggleMuteTarget(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String,
-              let t = OutputTarget(rawValue: raw) else { return }
-        let new = !(muted[t] ?? false)
-        QBLog.log("mute: \(t.rawValue) \(new ? "on" : "off")")
-        glue.setBool(id: t.muteId, new)
-        muted[t] = new
-        refreshMenu()
-    }
-
-    /// Hardware dim on the speakers (Out 1‑2), via the glue.
-    @objc private func toggleDim(_ sender: NSMenuItem) {
-        let new = !speakerDim
-        QBLog.log("dim: speakers \(new ? "on" : "off")")
-        if writeMonitorFlag(reg: 0x40, output: 0, on: new) { speakerDim = new }
-        refreshMenu()
-    }
 
     // MARK: - Monitor dim/sum transport (glue property or device register)
 
@@ -2484,15 +2236,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private lazy var settingsWindow = SettingsWindowController()
 
-    /// The single unified audio-control window ("Quartet Control").
-    @objc private func openControl(_ sender: NSMenuItem) {
-        QuartetControlController.shared.show()
-    }
-
-    @objc private func openSettings(_ sender: NSMenuItem) {
-        settingsWindow.show()
-    }
-
     /// Wire the Quartet Control window's callbacks to this delegate's plumbing.
     private func setupConsoleWindow() {
         let control = QuartetControlController.shared
@@ -2524,7 +2267,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             // 11.7 sweep: the dim LEVEL doesn't exist on the wire (dim is a
             // bool at 0x40) — the old float writes were a misdecode; drop them
-            QBLog.log("transport: no direct mapping for double write (glue offline) — dropped")
             QBLog.log("transport: no direct mapping for double write (glue offline) — dropped")
         }
         // (The routing cards' trim knobs are SOFTWARE trim, applied inside
@@ -2569,7 +2311,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             self.glue.setInt(id: id, value)
         }
-        control.onWriteString = { [weak self] id, value in self?.glue.setString(id: id, value) }
         control.onRequestTree = { [weak self] in self?.glue.requestTree() }
         control.onSeedTree = { [weak self] in self?.lastTree }
         // The sweep's monitor-fader reads keep the app's state truthful —
@@ -2698,7 +2439,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settingsWindow.onMidiClear = { [weak self] in
             self?.learningMidi = false
             self?.midiTrigger = nil
-            UserDefaults.standard.removeObject(forKey: "midiTrigger")
+            UserDefaults.standard.removeObject(forKey: UserDefaultsKeys.midiTrigger)
         }
         // Learn state + cancel (the MIDI watcher is owned here).
         settingsWindow.isMidiLearning = { [weak self] in self?.learningMidi ?? false }
@@ -2971,7 +2712,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settingsWindow.readHwoutRouting = { [weak self] in
             guard self != nil else { return [] }
             return (0..<4).map { slot in
-                let v = UserDefaults.standard.object(forKey: "hwout.route.\(slot)") as? Int
+                let v = UserDefaults.standard.object(forKey: UserDefaultsKeys.hwoutRoute(slot)) as? Int
                 return v ?? (slot == 3 ? 3 : slot)   // the HP's default = PB 7-8; the pairs = their own PB
             }
         }
@@ -2984,7 +2725,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let ok = self!.directUSB.setRawByte(0x53, index: wI, byte: UInt8(source))
                 QBLog.log("settings: routing slot \(slot) → 0x53 wI=\(wI) =\(source) \(ok ? "ok" : "FAILED")")
             }
-            UserDefaults.standard.set(source, forKey: "hwout.route.\(slot)")
+            UserDefaults.standard.set(source, forKey: UserDefaultsKeys.hwoutRoute(slot))
         }
         // (the routing's boot push lives in pushSavedRouting() — called
         // from the direct-session open)
@@ -3007,48 +2748,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         NotificationCenter.default.addObserver(forName: .init("qb.momentaryChanged"),
                                                object: nil, queue: .main) { [weak self] _ in
-            self?.talkbackMomentary = UserDefaults.standard.bool(forKey: "momentary")
+            self?.talkbackMomentary = UserDefaults.standard.bool(forKey: UserDefaultsKeys.talkbackMomentary)
         }
     }
 
     // MARK: - Insert shortcuts
 
-    /// Start/stop the AU insert and persist the choice — the ONLY writer of
-    /// "insertEnabled" (launch + Quartet (re)connect read it back). Restored
-    /// from the pre-redesign menu; losing it left no way to start the insert
-    /// (routing stayed greyed out on machines that never had the old build).
-    @objc private func toggleInsert(_ sender: NSMenuItem) {
-        let on = !InsertServer.shared.running
-        UserDefaults.standard.set(on, forKey: "insertEnabled")
-        InsertServer.shared.setRunning(on)
-    }
-
-    @objc private func toggleBypassAll(_ sender: NSMenuItem) {
-        InsertServer.shared.setBypassAll(!InsertServer.shared.bypassAll)
-    }
-
-    @objc private func openPrivacySettings(_ sender: NSMenuItem) {
-        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_SystemAudioRecording")!)
-    }
-
-    @objc private func openLog(_ sender: NSMenuItem) {
-        NSWorkspace.shared.open(QBLog.url)
-    }
-}
-
-extension AppDelegate: NSMenuDelegate {
-    func menuWillOpen(_ menu: NSMenu) {
-        // apply any coalesced rebuild now — never rebuild while a menu is open
-        if menuRefreshPending {
-            menuRefreshPending = false
-            rebuildMenu()
-        }
-    }
-
-    func menuDidClose(_ menu: NSMenu) {
-        // state may change while the menu is open; refresh after close
-        DispatchQueue.main.async { self.refreshMenu() }
-    }
 }
 
 private extension Data {

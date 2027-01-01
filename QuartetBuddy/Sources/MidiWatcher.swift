@@ -20,7 +20,6 @@ final class MidiWatcher {
         var isDown: Bool
     }
 
-    var onTrigger: ((Trigger, Bool) -> Void)?
     var onAnyEvent: ((MidiEvent) -> Void)?
 
     private var client = MIDIClientRef()
@@ -59,7 +58,7 @@ final class MidiWatcher {
         let list = pktList.pointee
         var offset = MemoryLayout<MIDIPacketList>.offset(of: \MIDIPacketList.packet)!
         let base = UnsafeRawPointer(pktList)
-        var messages: [(MidiEvent, Trigger?, Bool)] = []   // (event, trigger, isDown)
+        var messages: [MidiEvent] = []
         for _ in 0..<list.numPackets {
             let packetPtr = (base + offset).assumingMemoryBound(to: MIDIPacket.self)
             let packet = packetPtr.pointee
@@ -75,20 +74,17 @@ final class MidiWatcher {
                     let note = Int(bytes[idx + 1])
                     let vel = Int(bytes[idx + 2])
                     let isDown = vel > 0
-                    messages.append((MidiEvent(channel: channel, kind: .note, number: note, value: vel, isDown: isDown),
-                                      Trigger(channel: channel, kind: .note, number: note), isDown))
+                    messages.append(MidiEvent(channel: channel, kind: .note, number: note, value: vel, isDown: isDown))
                     idx += 3
                 case 0x80 where idx + 2 < Int(packet.length):
                     let note = Int(bytes[idx + 1])
-                    messages.append((MidiEvent(channel: channel, kind: .note, number: note, value: 0, isDown: false),
-                                      Trigger(channel: channel, kind: .note, number: note), false))
+                    messages.append(MidiEvent(channel: channel, kind: .note, number: note, value: 0, isDown: false))
                     idx += 3
                 case 0xB0 where idx + 2 < Int(packet.length):
                     let cc = Int(bytes[idx + 1])
                     let val = Int(bytes[idx + 2])
                     let isDown = val >= 64
-                    messages.append((MidiEvent(channel: channel, kind: .cc, number: cc, value: val, isDown: isDown),
-                                      Trigger(channel: channel, kind: .cc, number: cc), isDown))
+                    messages.append(MidiEvent(channel: channel, kind: .cc, number: cc, value: val, isDown: isDown))
                     idx += 3
                 default:
                     idx += 1
@@ -100,9 +96,8 @@ final class MidiWatcher {
         guard !messages.isEmpty else { return }
         DispatchQueue.main.async { [weak self] in
             guard self != nil else { return }
-            for (event, trigger, isDown) in messages {
+            for event in messages {
                 self!.onAnyEvent?(event)
-                if let trigger { self!.onTrigger?(trigger, isDown) }
             }
         }
     }

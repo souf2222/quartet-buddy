@@ -430,7 +430,7 @@ final class InsertServer: NSObject {
         loadPairs()
         resolveRoutes()
 
-        guard let quartet = OSVolumeMirror.scanForQuartet() else {
+        guard let quartet = DeviceLookup.findQuartet() else {
             throw InsertError.other("Quartet not found in Core Audio")
         }
         let quartetUID = try Self.deviceUID(quartet)
@@ -662,26 +662,6 @@ final class InsertServer: NSObject {
         return "Mirror \(srcName) (\(pairs[i].stage.point))"
     }
 
-    /// Signal-flow line for the Outputs window, e.g.
-    /// "Playback 1–2 → ARC X → Out 1–2" /
-    /// "Playback 1–2 → Out 1–2 plug-in → Out 3–4".
-    func flowLine(_ i: Int) -> String {
-        guard let src = routes[i].src else { return "— → Out \(2 * i + 1)–\(2 * i + 2)" }
-        var parts: [String] = []
-        if routes[i].stage != nil {
-            let srcPlugin = pairs[src].pluginName.map(Self.shortName) ?? "no plug-in"
-            parts.append("Playback \(2 * src + 1)–\(2 * src + 2)")
-            parts.append("\(srcPlugin) (Out \(2 * src + 1)–\(2 * src + 2))")
-        } else {
-            parts.append("Playback \(2 * src + 1)–\(2 * src + 2)")
-        }
-        if let pl = pairs[i].pluginName, pairs[i].enabled, !bypassAll {
-            parts.append(Self.shortName(pl))
-        }
-        parts.append("Out \(2 * i + 1)–\(2 * i + 2)")
-        return parts.joined(separator: " → ")
-    }
-
     /// "IK Multimedia: ARC X" → "ARC X" (unchanged when no company).
     static func shortName(_ name: String) -> String {
         if let r = name.range(of: ": ") { return String(name[r.upperBound...]) }
@@ -706,13 +686,13 @@ final class InsertServer: NSObject {
     /// The Quartet's LIVE hardware rate read straight from Core Audio —
     /// the actual active value, not the last one we requested.
     static func deviceSampleRate() -> Double? {
-        guard let dev = OSVolumeMirror.scanForQuartet() else { return nil }
+        guard let dev = DeviceLookup.findQuartet() else { return nil }
         return deviceRate(dev)
     }
 
     /// Sample rates the Quartet hardware advertises (Hz, ascending).
     static func availableSampleRates() -> [Double] {
-        guard let dev = OSVolumeMirror.scanForQuartet() else { return quartetRateFallback }
+        guard let dev = DeviceLookup.findQuartet() else { return quartetRateFallback }
         var addr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyAvailableNominalSampleRates,
                                               mScope: kAudioObjectPropertyScopeGlobal,
                                               mElement: kAudioObjectPropertyElementMain)
@@ -742,7 +722,7 @@ final class InsertServer: NSObject {
     /// (the HAL applies the change asynchronously).
     @discardableResult
     static func setDeviceSampleRate(_ rate: Double) -> Bool {
-        guard let dev = OSVolumeMirror.scanForQuartet() else { return false }
+        guard let dev = DeviceLookup.findQuartet() else { return false }
         var r = rate
         var addr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyNominalSampleRate,
                                               mScope: kAudioObjectPropertyScopeGlobal,
@@ -759,7 +739,7 @@ final class InsertServer: NSObject {
     /// even across a USB replug) — so a real buffer selector writes the
     /// CoreAudio property directly, like setDeviceSampleRate does.
     static func deviceBufferFrames() -> UInt32? {
-        guard let dev = OSVolumeMirror.scanForQuartet() else { return nil }
+        guard let dev = DeviceLookup.findQuartet() else { return nil }
         var v = UInt32(0)
         var size = UInt32(MemoryLayout<UInt32>.size)
         var addr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyBufferFrameSize,
@@ -769,25 +749,12 @@ final class InsertServer: NSObject {
         return v
     }
 
-    /// The device's allowed buffer range; the manager clamps and rounds
-    /// (the driver takes anything 15…4096 — snap to the classic sizes).
-    static func deviceBufferRange() -> ClosedRange<UInt32>? {
-        guard let dev = OSVolumeMirror.scanForQuartet() else { return nil }
-        var range = AudioValueRange()
-        var size = UInt32(MemoryLayout<AudioValueRange>.size)
-        var addr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyBufferFrameSizeRange,
-                                              mScope: kAudioObjectPropertyScopeGlobal,
-                                              mElement: kAudioObjectPropertyElementMain)
-        guard AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &range) == noErr else { return nil }
-        return UInt32(range.mMinimum)...UInt32(range.mMaximum)
-    }
-
     /// Write the device IO buffer; true when Core Audio accepted it. The
     /// HAL reconfigures all the device's clients (a short audio hiccup at
     /// re-lock) — callers should restart the insert right after.
     @discardableResult
     static func setDeviceBufferFrames(_ frames: UInt32) -> Bool {
-        guard let dev = OSVolumeMirror.scanForQuartet() else { return false }
+        guard let dev = DeviceLookup.findQuartet() else { return false }
         var v = frames
         var addr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyBufferFrameSize,
                                               mScope: kAudioObjectPropertyScopeGlobal,
@@ -1178,7 +1145,6 @@ final class InsertServer: NSObject {
 
     func pluginName(_ i: Int) -> String? { pairs[i].pluginName }
     func source(_ i: Int) -> PairSource { pairs[i].source }
-    func bypass(_ i: Int) -> Bool { !pairs[i].enabled }
 
     private func instantiatePlugin(_ i: Int, _ desc: AudioComponentDescription) throws {
         let effect = AVAudioUnitEffect(audioComponentDescription: desc)
