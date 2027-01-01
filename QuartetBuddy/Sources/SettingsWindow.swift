@@ -45,7 +45,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
     /// Talkback source picker: `readTalkback` → the helper app's subtree
     /// description (sources + selection), `writeTalkbackSource` → the
     /// source-device + channel writes.
-    var readTalkback: (() -> AppDelegate.TalkbackSourceDescription?)?
+    var readTalkback: (() -> TalkbackSourceDescription?)?
     var writeTalkbackSource: ((String, Int) -> Void)?
 
     /// Hardware mixers (Settings ▸ Quartet ▸ Hardware Mixers): the two
@@ -1880,7 +1880,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
     @objc private func hwoutTrimChanged(_ sender: NSSlider) {
         let pair = sender.tag - 3700
         guard !hwoutTrimSuppress, (0...2).contains(pair) else { return }
-        let db = min(AppDelegate.hwoutTrimMax, max(AppDelegate.hwoutTrimMin,
+        let db = min(GainDomain.hardwareTrimMax, max(GainDomain.hardwareTrimMin,
             (sender.doubleValue * 2).rounded() / 2))   // 0.5 dB steps, clamped
         sender.doubleValue = db
         hwoutTrimReadouts[pair].stringValue = String(format: "%.1f dB", db)
@@ -1953,7 +1953,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
             }
             // tree values outside the hard range can't be shown — the
             // slider clamps them (the next change writes the clamp back)
-            let shown = min(AppDelegate.hwoutTrimMax, max(AppDelegate.hwoutTrimMin, db))
+            let shown = min(GainDomain.hardwareTrimMax, max(GainDomain.hardwareTrimMin, db))
             dash.isHidden = true
             slider.isHidden = false
             slider.isEnabled = connected

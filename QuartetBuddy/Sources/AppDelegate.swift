@@ -3,212 +3,6 @@ import CoreMIDI
 import Carbon.HIToolbox
 import ServiceManagement
 
-// Path-ids captured from live traffic (see docs/protocol-notes.md).
-// They are a deterministic hash of the property path INCLUDING the device
-// serial — Apogee's own apps use the same values — so each physical
-// Quartet has its OWN id table (verified live: two units side by side
-// needed different ids for every device-scoped property). App-scoped
-// properties (talkback, under Apps/Apogee Talkback helper) are identical
-// on every unit.
-//
-// The app picks the table by the serial found in the glue tree (see
-// AppDelegate.setupGlue). Path-ids are computed from the hash formula,
-// so every Quartet works out of the box — no setup wizard needed.
-enum PathIds {
-    struct DeviceTable {
-        var hwout0Gain: [UInt8]   // Main Out fader (double)
-        var hwout1Gain: [UInt8]   // Headphones fader (double)
-        var hwout0Mute: [UInt8]   // Main Out mute (bool)
-        var hwout1Mute: [UInt8]   // Headphones mute (bool)
-        var hwout0Dim: [UInt8]    // Main Out dim (bool)
-
-        // Console-window additions (Quartet Console). All optional/defaulted:
-        // tables captured before these existed decode with empty values, and
-        // every control still works if its id was never captured — the
-        // console window shows a Learn button for it instead.
-
-        // Per analog input (key = input index 0…3):
-        var hwinRefLevel: [Int: [UInt8]] = [:]   // analogRefLevel (int32)
-        var hwinMicGain: [Int: [UInt8]] = [:]    // micSettings.PreModelQuartet.gain (double)
-        var hwinInstGain: [Int: [UInt8]] = [:]   // instSettings.PreModelQuartet.gain (double)
-        var hwinPhantom: [Int: [UInt8]] = [:]    // micSettings.phantom +48V (bool)
-        var hwinSoftLimit: [Int: [UInt8]] = [:]  // softLimit (bool)
-        var hwinPolarity: [Int: [UInt8]] = [:]   // polarityInvert (bool)
-
-        // Output extras:
-        var hwout0Sum: [UInt8]? = nil            // Main Out sum/mono (bool)
-        var hwout1Sum: [UInt8]? = nil            // Headphones sum/mono (bool)
-        var hwout1Dim: [UInt8]? = nil            // Headphones dim (bool)
-
-        /// Debug-friendly form: `1f1d4c1d`-style hex.
-        func hex(_ id: [UInt8]) -> String { id.map { String(format: "%02x", $0) }.joined() }
-        var summary: String {
-            "gain0=\(hex(hwout0Gain)) gain1=\(hex(hwout1Gain)) mute0=\(hex(hwout0Mute)) " +
-            "mute1=\(hex(hwout1Mute)) dim0=\(hex(hwout0Dim))"
-        }
-
-        /// Every id already assigned in this table — used by the console
-        /// Learn mode and the wizard to never re-capture a known control.
-        var knownIds: [[UInt8]] {
-            var ids: [[UInt8]] = [hwout0Gain, hwout1Gain, hwout0Mute, hwout1Mute, hwout0Dim,
-                                  hwout0Sum, hwout1Sum, hwout1Dim].compactMap { $0 }
-            ids += Array(hwinRefLevel.values) + Array(hwinMicGain.values) + Array(hwinInstGain.values)
-            ids += Array(hwinPhantom.values) + Array(hwinSoftLimit.values) + Array(hwinPolarity.values)
-            return ids
-        }
-    }
-
-    /// App-scoped — identical on every device (hashes to the same value by
-    /// the formula below; kept as a compile-time constant for the log/tests).
-    static let talkbackOn: [UInt8] = [0x8f, 0x0a, 0x6a, 0x00]
-
-    /// The original captured unit's output ids — only used before the first
-    /// tree arrives (serial unknown). Once the tree lands, every id is
-    /// computed (see `computedTable`).
-    static let defaultTable = DeviceTable(
-        hwout0Gain: [0xc5, 0xa2, 0xbd, 0xb5],
-        hwout1Gain: [0x64, 0x7b, 0x72, 0xb7],
-        hwout0Mute: [0x5f, 0xa9, 0xc0, 0xb5],
-        hwout1Mute: [0xfe, 0x81, 0x75, 0xb7],
-        hwout0Dim:  [0x82, 0x2c, 0x69, 0x37])
-
-    // MARK: - The descriptor hash
-    //
-    // The path-id of a property is a Java string hash (h = h·31 + UTF-8
-    // byte, 32-bit wrapping) of its slash path from the tree root, sent as
-    // the 32-bit result little-endian:
-    //
-    //   device-scoped:  /dev/<serial>/<node>/<node>/…/<property>
-    //   app-scoped:     /Apps/Apogee Talkback helper/Talkback/<property>
-    //
-    // Verified against 22 live-captured pairs across two physical units
-    // (outputs, both gain modes, phantom, soft limit, polarity, ref level),
-    // plus a live write test against a never-captured id (hwin2.softLimit).
-    // Consequence: every id for ANY Quartet is computable from the serial —
-    // no capture wizard, no Learn mode, nothing.
-    static func hash(_ path: String) -> [UInt8] {
-        var h: Int32 = 0
-        for b in path.utf8 { h = h &* 31 &+ Int32(b) }
-        let v = UInt32(bitPattern: h)
-        return [UInt8(v & 0xff), UInt8((v >> 8) & 0xff),
-                UInt8((v >> 16) & 0xff), UInt8((v >> 24) & 0xff)]
-    }
-
-    /// Path-id of ANY property under the connected Quartet's device node,
-    /// computed on the fly — the sample-rate precedent (protocol-notes.md,
-    /// "Device sample rate — WRITABLE via Glue"): every path-id is the
-    /// java31 hash of the slash path, so nothing beyond the serial is
-    /// needed. nil when no device is tree-connected (nothing to hash
-    /// against — callers must handle the nil and log).
-    static func dev(_ rel: String) -> [UInt8]? {
-        guard let serial = activeSerial else { return nil }
-        return hash("/dev/\(serial)/" + rel)
-    }
-
-    /// Path-id of an app-scoped property — `/Apps/<rel>` (Talkback lives
-    /// under `/Apps/Apogee Talkback helper/Talkback/…`; identical on
-    /// every unit because it carries no serial).
-    static func app(_ rel: String) -> [UInt8] {
-        hash("/Apps/" + rel)
-    }
-
-    /// The complete id table for a serial — every control the console and
-    /// menubar features touch, computed, nothing captured.
-    static func computedTable(serial: String) -> DeviceTable {
-        func id(_ rel: String) -> [UInt8] { Self.hash("/dev/\(serial)/" + rel) }
-        var t = DeviceTable(
-            hwout0Gain: id("hwout/hwout0/gain"),
-            hwout1Gain: id("hwout/hwout1/gain"),
-            hwout0Mute: id("hwout/hwout0/mute"),
-            hwout1Mute: id("hwout/hwout1/mute"),
-            hwout0Dim:  id("hwout/hwout0/dim"))
-        t.hwout0Sum = id("hwout/hwout0/sum")
-        t.hwout1Sum = id("hwout/hwout1/sum")
-        t.hwout1Dim = id("hwout/hwout1/dim")
-        for i in 0..<4 {
-            let h = "hwin\(i)"
-            t.hwinRefLevel[i] = id("hwin/\(h)/analogRefLevel")
-            t.hwinMicGain[i]  = id("hwin/\(h)/micSettings/PreModelQuartet/gain")
-            t.hwinInstGain[i] = id("hwin/\(h)/instSettings/PreModelQuartet/gain")
-            t.hwinPhantom[i]  = id("hwin/\(h)/micSettings/phantom")
-            t.hwinSoftLimit[i] = id("hwin/\(h)/softLimit")
-            t.hwinPolarity[i] = id("hwin/\(h)/polarityInvert")
-        }
-        return t
-    }
-
-    /// The table for the connected Quartet.
-    private(set) static var active = defaultTable
-
-    /// The connected device's serial (from the tree), for the log.
-    private(set) static var activeSerial: String?
-
-    /// Pick the id table for the connected Quartet's serial — computed from
-    /// the hash formula; works for ANY Quartet, known or brand new.
-    static func select(serial: String?) {
-        guard serial != activeSerial else { return }
-        activeSerial = serial
-        if let serial {
-            active = computedTable(serial: serial)
-            QBLog.log("path-ids: computed table for \(serial): \(active.summary)")
-        } else {
-            active = defaultTable
-        }
-    }
-
-    /// Legacy capture endpoint. The hash formula computes every id now, so
-    /// captured tables are never stored or consulted — this is a no-op
-    /// re-select kept for the one internal `learn` caller.
-    static func adopt(table: DeviceTable, for serial: String) {
-        select(serial: serial)  // computed tables ignore the passed table anyway
-    }
-
-    /// Assign a newly captured id to a console-window control and persist it
-    /// (Quartet Console Learn mode). Key format: "hwinMicGain.2" for input
-    /// controls (input index suffix) or "hwout0Sum" / "hwout0Gain" for output
-    /// properties. Unknown keys are ignored.
-    static func learn(id: [UInt8], key: String) {
-        var t = active
-        let parts = key.split(separator: ".").map(String.init)
-        let idx = parts.count > 1 ? Int(parts[1]) ?? -1 : -1
-        switch parts[0] {
-        case "hwinRefLevel" where idx >= 0: t.hwinRefLevel[idx] = id
-        case "hwinMicGain" where idx >= 0: t.hwinMicGain[idx] = id
-        case "hwinInstGain" where idx >= 0: t.hwinInstGain[idx] = id
-        case "hwinPhantom" where idx >= 0: t.hwinPhantom[idx] = id
-        case "hwinSoftLimit" where idx >= 0: t.hwinSoftLimit[idx] = id
-        case "hwinPolarity" where idx >= 0: t.hwinPolarity[idx] = id
-        case "hwout0Sum": t.hwout0Sum = id
-        case "hwout1Sum": t.hwout1Sum = id
-        case "hwout1Dim": t.hwout1Dim = id
-        case "hwout0Gain": t.hwout0Gain = id
-        case "hwout1Gain": t.hwout1Gain = id
-        case "hwout0Mute": t.hwout0Mute = id
-        case "hwout1Mute": t.hwout1Mute = id
-        case "hwout0Dim": t.hwout0Dim = id
-        default: return
-        }
-        if let serial = activeSerial {
-            adopt(table: t, for: serial)
-        } else {
-            active = t
-        }
-        QBLog.log("path-ids: learned \(key) = \(t.hex(id))")
-    }
-}
-
-enum OutputTarget: String, CaseIterable, Codable {
-    case mainOut = "Main Out"
-    case headphones = "Headphones"
-
-    var gainId: [UInt8] { self == .mainOut ? PathIds.active.hwout0Gain : PathIds.active.hwout1Gain }
-    var muteId: [UInt8] { self == .mainOut ? PathIds.active.hwout0Mute : PathIds.active.hwout1Mute }
-
-    /// The vendor-request channel (the wIndex in bRequest 0x33/0x35):
-    /// hwout0 = Main Out → ch0, hwout1 = HP → ch1 (verified by read-backs).
-    var usbChannel: UInt16 { self == .mainOut ? 0 : 1 }
-}
-
 final class AppDelegate: NSObject, NSApplicationDelegate {
 
     let glue = GlueClient()
@@ -221,6 +15,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let midi = MidiWatcher()
     let quartetPresence = QuartetPresence()
     let osSlider = OSVolumeMirror()
+    /// The single observable state store shared with the control window.
+    let deviceState = DeviceState.shared
 
     var statusItem: NSStatusItem!
 
@@ -230,45 +26,79 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var selectedOutput: OutputTarget {
         didSet {
             syncMacSlider(force: true)    // slider follows whichever output is bound
-            if gainKnown {
+            if gainKnown, let mute = muted(for: selectedOutput) {
                 // macOS mute display follows the newly selected output too
                 // (writes the OS mute once — see OSVolumeMirror.syncMuteAfterSwitch)
-                osSlider.syncMuteAfterSwitch(to: muted[selectedOutput] ?? false)
+                osSlider.syncMuteAfterSwitch(to: mute)
             } else {
-                osSlider.noteTargetSwitch()   // pre-tree: stale OS mute must not leak
+                osSlider.noteTargetSwitch()   // unknown/pre-tree: stale OS mute must not leak
             }
             refreshMenu()
         }
     }
-    var gain: [OutputTarget: Double] = [.mainOut: 0, .headphones: 0]
-    var muted: [OutputTarget: Bool] = [.mainOut: false, .headphones: false]
+    /// All output consumers share DeviceState.monitors. These helpers keep
+    /// optional values optional: missing tree/register state is unknown, not
+    /// an invented 0 dB or false flag.
+    private func updateMonitors(_ transform: (inout [MonitorState]) -> Void) {
+        var monitors = deviceState.monitors
+        transform(&monitors)
+        deviceState.monitors = monitors
+        deviceState.notify()
+    }
 
-    static let minDB: Double = -64
-    static let maxDB: Double = 0
+    private func gain(for target: OutputTarget) -> Double? {
+        target == .mainOut ? deviceState.monitors[0].gain : deviceState.monitors[1].gain
+    }
 
-    /// A plausible hardware fader level (finite, inside minDB…maxDB plus a
-    /// little driver-rounding slack). Anything else — the -255 sentinel a
-    /// wedged driver returns, NaN, etc. — must never reach the Quartet:
-    /// out-of-range gain writes crashed the whole unit (Oct 19 2026).
-    static func isValidDB(_ db: Double) -> Bool {
-        db.isFinite && db >= minDB - 1 && db <= maxDB + 1
+    private func setGain(_ target: OutputTarget, _ value: Double?) {
+        updateMonitors { monitors in
+            if target == .mainOut { monitors[0].gain = value } else { monitors[1].gain = value }
+        }
+    }
+
+    private func muted(for target: OutputTarget) -> Bool? {
+        target == .mainOut ? deviceState.monitors[0].mute : deviceState.monitors[1].mute
+    }
+
+    private func setMuted(_ target: OutputTarget, _ value: Bool?) {
+        updateMonitors { monitors in
+            if target == .mainOut { monitors[0].mute = value } else { monitors[1].mute = value }
+        }
     }
 
     var talkbackOn = false
     var talkbackMomentary = false
 
     /// Hardware dim on the speakers (Out 1‑2), synced from the glue tree.
-    var speakerDim = false
+    var speakerDim: Bool? {
+        get { deviceState.monitors[0].dim }
+        set { updateMonitors { $0[0].dim = newValue } }
+    }
     /// Hardware sum/mono on the speakers + dim/sum on the headphones —
     /// shortcut toggles need the current state; synced like speakerDim.
-    var speakerSum = false
-    var headphoneDim = false
-    var headphoneSum = false
+    var speakerSum: Bool? {
+        get { deviceState.monitors[0].sum }
+        set { updateMonitors { $0[0].sum = newValue } }
+    }
+    var headphoneDim: Bool? {
+        get { deviceState.monitors[1].dim }
+        set { updateMonitors { $0[1].dim = newValue } }
+    }
+    var headphoneSum: Bool? {
+        get { deviceState.monitors[1].sum }
+        set { updateMonitors { $0[1].sum = newValue } }
+    }
     /// Local key monitor for app-only shortcuts (Quartet Control focused).
     private var localMonitor: Any?
     /// True once a tree has given us real hardware gain values (never
     /// enforce the macOS slider from the pre-tree defaults).
-    private var gainKnown = false
+    private var gainKnown: Bool {
+        get { deviceState.gainKnown }
+        set {
+            deviceState.gainKnown = newValue
+            deviceState.notify()
+        }
+    }
     /// Last level enforced per output — the glue stream echoes BOTH
     /// outputs' gains every tree (2 s), and a single scalar dedupe made
     /// the non-selected target's echo differ every time, re-firing
@@ -284,9 +114,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func syncMacSlider(force: Bool = false) {
         guard gainKnown else { return }
         let target = selectedOutput
-        let db = gain[target] ?? 0
+        guard let db = gain(for: target) else { return }
         guard force || lastSliderDB[target] != db else { return }
-        guard Self.isValidDB(db) else {
+        guard GainDomain.isValidDB(db) else {
             QBLog.log(String(format: "slider sync: IGNORED bogus hardware level %.1f dB", db))
             return
         }
@@ -322,6 +152,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         return ok
+    }
+
+    /// The single write-transport policy. Glue is preferred only while it is
+    /// actually connected; otherwise AppDelegate opens/uses direct USB, or
+    /// reports unavailable. The controller never makes this decision.
+    private enum WriteTransport { case glue, direct, unavailable }
+    private func writeTransport() -> WriteTransport {
+        if glue.state == .connected { return .glue }
+        return ensureDirectUSB() ? .direct : .unavailable
     }
 
     /// THE SINGLE SYNC CHAIN (Nov 26 v3). Every slow-path step — the open
@@ -514,7 +353,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         // ACCEPTED: only now does the read reach the app's state
-        for (target, v) in readGain { gain[target] = v }
+        for (target, v) in readGain { setGain(target, v) }
         gainKnown = true
         syncMacSlider(force: true)   // pin the macOS slider to the card's REAL level
         refreshMenu()                // the icon/state line follow the real health
@@ -545,37 +384,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// are unavailable.
     @discardableResult
     private func writeGain(_ target: OutputTarget, _ db: Double) -> Bool {
-        if case .connected = glue.state {
-            glue.setDouble(id: target.gainId, db)
-            if target == .mainOut { armSpeakerWriteGuard(db) }
-            return true
-        }
-        guard ensureDirectUSB() else {
+        switch writeTransport() {
+        case .glue:
+            let ok = glue.setDouble(id: target.gainId, db)
+            if ok, target == .mainOut { armSpeakerWriteGuard(db) }
+            return ok
+        case .direct:
+            // the vendor protocol takes whole |dB|; keep the sign implicit
+            let whole = Int(db.rounded())
+            let ok = directUSB.setGain(channel: target.usbChannel, minusDB: whole)
+            if ok { QBLog.log(String(format: "transport: directUSB gain %@ %.0f dB", target.rawValue, db)) }
+            if ok, target == .mainOut { armSpeakerWriteGuard(db) }
+            return ok
+        case .unavailable:
             QBLog.log("transport: gain write unavailable (no glue, no direct session)")
             return false
         }
-        // the vendor protocol takes whole |dB|; keep the sign implicit
-        // (the Quartet's fader gains are ≤ 0)
-        let whole = Int(db.rounded())
-        let ok = directUSB.setGain(channel: target.usbChannel, minusDB: whole)
-        if ok { QBLog.log(String(format: "transport: directUSB gain %@ %.0f dB", target.rawValue, db)) }
-        if ok, target == .mainOut { armSpeakerWriteGuard(db) }
-        return ok
     }
 
     /// The mute write with the transport selection.
     @discardableResult
     private func writeMute(_ target: OutputTarget, _ m: Bool) -> Bool {
-        if case .connected = glue.state {
-            glue.setBool(id: target.muteId, m)
-            if target == .mainOut { armMainOutMuteGuard(m) }
-            return true
+        switch writeTransport() {
+        case .glue:
+            let ok = glue.setBool(id: target.muteId, m)
+            if ok, target == .mainOut { armMainOutMuteGuard(m) }
+            return ok
+        case .direct:
+            let ok = directUSB.setMute(channel: target.usbChannel, on: m)
+            if ok { QBLog.log("transport: directUSB mute \(target.rawValue) \(m ? "on" : "off")") }
+            if ok, target == .mainOut { armMainOutMuteGuard(m) }
+            return ok
+        case .unavailable:
+            return false
         }
-        guard ensureDirectUSB() else { return false }
-        let ok = directUSB.setMute(channel: target.usbChannel, on: m)
-        if ok { QBLog.log("transport: directUSB mute \(target.rawValue) \(m ? "on" : "off")") }
-        if ok, target == .mainOut { armMainOutMuteGuard(m) }
-        return ok
     }
 
     /// RANGE-VALIDATED: a wedged Apogee driver makes CoreAudio reads return
@@ -586,7 +428,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func osSliderMoved(to db: Double) {
         guard !QuartetControlController.shared.isLearning else { return }   // a capture is listening
         guard gainKnown || directUSB.opened || ensureDirectUSB() else { return }
-        guard Self.isValidDB(db) else {
+        guard GainDomain.isValidDB(db) else {
             QBLog.log(String(format: "slider sync: IGNORED bogus slider level %.1f dB (driver wedge?)", db))
             return
         }
@@ -617,7 +459,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         let target = selectedOutput
-        let current = gain[target] ?? 0
+        let current = gain(for: target) ?? 0
         if abs(db - current) <= 0.5 {
             QBLog.log(String(format: "mirror: osSliderMoved %.1f dB == target's current (%@) — own echo, skipped", db, target.rawValue))
         } else {
@@ -646,12 +488,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let speaker = currentSpeakerLevel()
         if let speaker, abs(db - speaker) <= 1.0 {
             let continuesKeyWalk = prevProperty.map {
-                abs(Self.gridStep($0) - Self.gridStep(db)) == 1
+                abs(GainDomain.gridStep($0) - GainDomain.gridStep(db)) == 1
             } ?? false
             let physicalConfirmed = Date().timeIntervalSince(lastPhysicalMove) < 0.2
             if !continuesKeyWalk || physicalConfirmed {
                 QBLog.log(String(format: "mirror: driver push %.1f dB is the Main Out fader — %@ untouched", db, target.rawValue))
-                gain[.mainOut] = speaker
+                setGain(.mainOut, speaker)
                 refreshMenu()
                 return
             }
@@ -660,7 +502,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         QBLog.log(String(format: "slider sync: slider %.1f dB -> Quartet %@ (was %.1f)",
                          db, target.rawValue, current))
         guard writeGain(target, db) else { return }
-        gain[target] = db
+        setGain(target, db)
         lastSliderDB[target] = db
         osSlider.noteLevel(db)      // rebind/retries must re-apply THIS level, not a stale snapshot
         refreshMenu()
@@ -750,16 +592,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return v != 0
     }
 
-    /// The driver's key-grid step for a dB value: the macOS keys write the
-    /// scalar k/16 and the driver maps it to dB = -64 + 64·√(k/16), rounded
-    /// to whole dB (verified against the live property — k=0…16 → -64, -48,
-    /// -41, -36, -32, -28, -25, -22, -19, -16, -13, -11, -9, -6, -4, -2, 0;
-    /// the round-trip through this helper reproduces every k exactly).
-    static func gridStep(_ db: Double) -> Int {
-        let norm = (db - Self.minDB) / (Self.maxDB - Self.minDB)
-        return Int((16.0 * norm * norm).rounded())
-    }
-
     /// The property's previous value (every delivered event updates it,
     /// absorbed ones included — the property really sat there). The
     /// classification's grid-walk check reads it.
@@ -788,7 +620,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// (headphone) target — the corruption this guard exists to prevent.
     /// Safe now that DirectUSBClient serializes every control transfer.
     private func currentSpeakerLevel() -> Double? {
-        speakerLevelFromDevice() ?? gain[.mainOut]
+        speakerLevelFromDevice() ?? gain(for: .mainOut)
     }
 
     /// The DAC strips' firmware trim, pairs 0…2 — mono strips, so a pair
@@ -818,9 +650,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Firmware trim hard range: −10…0 dB (attenuation only). Clamped on
     /// EVERY path — settings write, reconnect push, DB readback — so no
     /// write and no saved value can leave the window.
-    static let hwoutTrimMin = -10.0
-    static let hwoutTrimMax = 0.0
-
     /// The saved settings-side hardware trims (`hwout.trim.<pair>`, set in
     /// Settings ▸ Quartet ▸ Outputs) → the unit. Called on every
     /// tree arrival; each value writes exactly once per value. A pair with
@@ -834,7 +663,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for pair in Self.hwoutTrimNodes.keys {
             guard UserDefaults.standard.object(forKey: UserDefaultsKeys.hwoutTrim(pair)) != nil else { continue }
             let raw = UserDefaults.standard.double(forKey: UserDefaultsKeys.hwoutTrim(pair))
-            let db = min(Self.hwoutTrimMax, max(Self.hwoutTrimMin, raw))
+            let db = min(GainDomain.hardwareTrimMax, max(GainDomain.hardwareTrimMin, raw))
             if raw != db {
                 UserDefaults.standard.set(db, forKey: UserDefaultsKeys.hwoutTrim(pair))
                 QBLog.log(String(format: "trim: pair %d saved %.1f dB out of range — clamped to %.1f", pair, raw, db))
@@ -877,8 +706,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // — the HP stuck muted; with the speakers muted, BOTH directions
         // died). A driver push (touchscreen / Control 2) is the register
         // CHANGING to the pushed state; an F10 leaves the register alone.
-        if let mOut = speakerMuteFromDevice(), mOut == m, muted[.mainOut] != m {
-            muted[.mainOut] = m      // the touchscreen moved it — keep the menu truthful
+        if let mOut = speakerMuteFromDevice(), mOut == m, muted(for: .mainOut) != m {
+            setMuted(.mainOut, m)      // the touchscreen moved it — keep the menu truthful
             QBLog.log("mute sync: OS mute \(m ? "on" : "off") is the Main Out fader's own mute (register changed) — \(target.rawValue) untouched")
             refreshMenu()
             return
@@ -889,10 +718,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // noise (the drift case: the property shows the speakers' mute).
         // The user's intent is always TOGGLE THE SELECTED OUTPUT; the
         // no-drift case is identical (m == !current there).
-        let new = !(muted[target] ?? false)
+        guard let current = muted(for: target) else { return }
+        let new = !current
         QBLog.log("mute sync: OS mute key -> toggle Quartet \(target.rawValue) → \(new ? "on" : "off")")
         guard writeMute(target, new) else { return }
-        muted[target] = new
+        setMuted(target, new)
         refreshMenu()
     }
 
@@ -924,6 +754,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setupInsert()
         setupSettingsWindow()
         setupConsoleWindow()
+        // All menu, shortcut, OS-mirror, and control-window consumers observe
+        // the same DeviceState store; refreshMenu also coalesces window paints.
+        deviceState.onChange = { [weak self] in self?.refreshMenu() }
 #if DEBUG
         // The talkback ear-test probe: walks the HP→Mixer route candidates
         // with read-backs while the user listens (see runTalkbackProbe — the
@@ -1159,41 +992,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // per-serial, so pick this unit's id table before anything else.
         PathIds.select(serial: GlueClient.quartetSerial(in: tree))
         if glue.state == .connected { syncSavedHardwareTrims() }
-        if let hw0 = GlueClient.findNode(in: tree, type: "hwout0"),
-           let hw1 = GlueClient.findNode(in: tree, type: "hwout1") {
-            let mainGain = GlueClient.doubleProp(hw0, "gain")
-            let headphoneGain = GlueClient.doubleProp(hw1, "gain")
-            // A partial or corrupt tree must not turn missing values into
-            // 0 dB/false and then pin those guesses onto the hardware. Keep
-            // the last known values and only mark the state known when both
-            // live gains are present and range-valid.
-            if let mainGain, AppDelegate.isValidDB(mainGain) {
-                gain[.mainOut] = mainGain
-            }
-            if let headphoneGain, AppDelegate.isValidDB(headphoneGain) {
-                gain[.headphones] = headphoneGain
-            }
-            if let mainGain, let headphoneGain,
-               AppDelegate.isValidDB(mainGain), AppDelegate.isValidDB(headphoneGain) {
-                gainKnown = true
-                syncMacSlider(force: true)
-            } else {
-                QBLog.log("tree: missing or invalid output gains — retained last-known state")
-            }
-            if let value = GlueClient.intProp(hw0, "mute") { muted[.mainOut] = value == 1 }
-            if let value = GlueClient.intProp(hw0, "dim") { speakerDim = value == 1 }
-            if let value = GlueClient.intProp(hw0, "sum") { speakerSum = value == 1 }
-            if let value = GlueClient.intProp(hw1, "mute") { muted[.headphones] = value == 1 }
-            if let value = GlueClient.intProp(hw1, "dim") { headphoneDim = value == 1 }
-            if let value = GlueClient.intProp(hw1, "sum") { headphoneSum = value == 1 }
+        // The control window's tree update owns the canonical input/monitor
+        // state. AppDelegate reads that same store instead of maintaining a
+        // second output model with different missing-property semantics.
+        QuartetControlController.shared.updateTree(tree)
+        let mainGain = gain(for: .mainOut)
+        let headphoneGain = gain(for: .headphones)
+        if let mainGain, let headphoneGain,
+           GainDomain.isValidDB(mainGain), GainDomain.isValidDB(headphoneGain) {
+            gainKnown = true
+            syncMacSlider(force: true)
+        } else {
+            gainKnown = false
+            QBLog.log("tree: missing or invalid output gains — state marked unknown")
         }
         if let tb = GlueClient.findNode(in: tree, type: "Talkback"),
            let props = tb["props"] as? [String: Any],
            let on = props["talkbackOn"] as? Bool {
             talkbackOn = on
         }
-        // full-state sync for the Quartet Control window (inputs + monitors)
-        QuartetControlController.shared.updateTree(tree)
         refreshMenu()
     }
 
@@ -1226,15 +1043,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             QuartetControlController.shared.handle(event)
             switch event.id {
             case PathIds.active.hwout0Gain where event.tag == 4:
-                self.gain[.mainOut] = event.value.readDouble()
+                self.setGain(.mainOut, event.value.readDouble())
                 self.syncMacSlider()
             case PathIds.active.hwout1Gain where event.tag == 4:
-                self.gain[.headphones] = event.value.readDouble()
+                self.setGain(.headphones, event.value.readDouble())
                 self.syncMacSlider()
             case PathIds.active.hwout0Mute where event.tag == 3:
-                self.muted[.mainOut] = event.value.first == 1
+                self.setMuted(.mainOut, event.value.first == 1)
             case PathIds.active.hwout1Mute where event.tag == 3:
-                self.muted[.headphones] = event.value.first == 1
+                self.setMuted(.headphones, event.value.first == 1)
             case PathIds.active.hwout0Dim where event.tag == 3:
                 self.speakerDim = event.value.first == 1
             case let id where event.tag == 3 && PathIds.active.hwout0Sum == id:
@@ -1349,10 +1166,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Speakers (monitor 0)
         case .speakerMute: toggleMute(.mainOut)
         case .speakerDim:
-            let on = !speakerDim
+            guard let current = speakerDim else { return }
+            let on = !current
             if writeMonitorFlag(reg: 0x40, output: 0, on: on) { speakerDim = on }
         case .speakerSum:
-            let on = !speakerSum
+            guard let current = speakerSum else { return }
+            let on = !current
             if writeMonitorFlag(reg: 0x46, output: 0, on: on) { speakerSum = on }
         case .speakerVolumeUp: adjust(.mainOut, shortcuts.volumeStep)
         case .speakerVolumeDown: adjust(.mainOut, -shortcuts.volumeStep)
@@ -1362,10 +1181,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Headphones (monitor 1)
         case .headphoneMute: toggleMute(.headphones)
         case .headphoneDim:
-            let on = !headphoneDim
+            guard let current = headphoneDim else { return }
+            let on = !current
             if writeMonitorFlag(reg: 0x40, output: 1, on: on) { headphoneDim = on }
         case .headphoneSum:
-            let on = !headphoneSum
+            guard let current = headphoneSum else { return }
+            let on = !current
             if writeMonitorFlag(reg: 0x46, output: 1, on: on) { headphoneSum = on }
         case .headphoneVolumeUp: adjust(.headphones, shortcuts.volumeStep)
         case .headphoneVolumeDown: adjust(.headphones, -shortcuts.volumeStep)
@@ -1423,9 +1244,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .muteAllOutputs:
             // ALWAYS mute — never unmute (a panic command must never
             // make sound by surprise).
-            for t in OutputTarget.allCases where muted[t] != true {
-                glue.setBool(id: t.muteId, true)
-                muted[t] = true
+            for t in OutputTarget.allCases where muted(for: t) != true {
+                if writeMute(t, true) { setMuted(t, true) }
             }
         }
         refreshMenu()
@@ -1817,10 +1637,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// glue.setDouble used to adopt a level the card never got, and the
     /// mirror then pinned that phantom onto the macOS slider).
     private func adjust(_ t: OutputTarget, _ delta: Double) {
-        let new = min(0, max(Self.minDB, (gain[t] ?? 0) + delta))
-        guard abs(new - (gain[t] ?? 0)) > 0.01 else { return }
+        guard let current = gain(for: t) else { return }
+        let new = min(0, max(GainDomain.minDB, current + delta))
+        guard abs(new - current) > 0.01 else { return }
         guard writeGain(t, new) else { return }
-        gain[t] = new
+        setGain(t, new)
         syncMacSlider()
         // Rebind/retries re-apply the SELECTED target's level onto the
         // macOS slider — note the level only when it is that target.
@@ -1832,9 +1653,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Hardware mute toggle per output target.
     private func toggleMute(_ t: OutputTarget) {
-        let new = !(muted[t] ?? false)
+        guard let current = muted(for: t) else { return }
+        let new = !current
         guard writeMute(t, new) else { return }
-        muted[t] = new
+        setMuted(t, new)
     }
 
     // MARK: - MIDI
@@ -1950,8 +1772,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             lastIconHeadphones = headphonesSelected
         }
         updateTalkbackDot()
-        let mainGain = gain[.mainOut] ?? 0
-        let hpGain = gain[.headphones] ?? 0
+        let mainGain = gain(for: .mainOut) ?? 0
+        let hpGain = gain(for: .headphones) ?? 0
         statusItem?.button?.toolTip =
             "Main Out \(String(format: "%.1f", mainGain)) dB · HP \(String(format: "%.1f", hpGain)) dB · Talkback \(talkbackOn ? "on" : "off")"
 
@@ -2032,25 +1854,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// entries in the log. Returns success.
     @discardableResult
     private func writeMonitorFlag(reg: UInt8, output: Int, on: Bool) -> Bool {
-        if case .connected = glue.state {
-            let active = PathIds.active
-            let id: [UInt8]? = reg == 0x40
-                ? (output == 0 ? active.hwout0Dim : active.hwout1Dim)
-                : (output == 0 ? active.hwout0Sum : active.hwout1Sum)
-            guard let id else { return false }
-            glue.setBool(id: id, on)
-            return true
+        guard (0..<2).contains(output) else { return false }
+        let active = PathIds.active
+        let id: [UInt8]?
+        switch (reg, output) {
+        case (0x35, 0): id = active.hwout0Mute
+        case (0x35, 1): id = active.hwout1Mute
+        case (0x40, 0): id = active.hwout0Dim
+        case (0x40, 1): id = active.hwout1Dim
+        case (0x46, 0): id = active.hwout0Sum
+        case (0x46, 1): id = active.hwout1Sum
+        default: return false
         }
-        guard ensureDirectUSB() else { return false }
-        let ok = directUSB.setOutputFlag(reg, output: UInt16(output), on: on)
-        QBLog.log("transport: directUSB output flag 0x\(String(reg, radix: 16)) out\(output) \(on ? "on" : "off") \(ok ? "ok" : "FAILED")")
-        if ok {
-            noteMonitorFlag(reg: reg, output: output, on: on)
-            // force a sweep so the window/panel pick the device's truth now
-            // (the cold dim/sum registers ride every 8th sweep otherwise)
-            QuartetControlController.shared.triggerDeviceSweep()
+        switch writeTransport() {
+        case .glue:
+            guard let id, !id.isEmpty else { return false }
+            return glue.setBool(id: id, on)
+        case .direct:
+            let ok = directUSB.setOutputFlag(reg, output: UInt16(output), on: on)
+            QBLog.log("transport: directUSB output flag 0x\(String(reg, radix: 16)) out\(output) \(on ? "on" : "off") \(ok ? "ok" : "FAILED")")
+            if ok {
+                noteMonitorFlag(reg: reg, output: output, on: on)
+                QuartetControlController.shared.triggerDeviceSweep()
+            }
+            return ok
+        case .unavailable:
+            return false
         }
-        return ok
     }
 
     /// Keep the app-side dim/sum copies (the menubar checkmark + the
@@ -2064,8 +1894,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case (0x46, 1): headphoneSum = on
         // the sweep's mute reads keep muted[] = the register's truth —
         // the register-delta tell in osMuteChanged compares against it
-        case (0x35, 0): muted[.mainOut] = on
-        case (0x35, 1): muted[.headphones] = on
+        case (0x35, 0): setMuted(.mainOut, on)
+        case (0x35, 1): setMuted(.headphones, on)
         default: break
         }
         refreshMenu()
@@ -2171,16 +2001,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Talkback source (the "who's talking" input the helper uses)
 
-    struct TalkbackSourceDescription {
-        /// The selectable sources, in tree order — device name + its
-        /// numberOfInputChannels.
-        var sources: [(device: String, channels: Int)]
-        /// Currently selected device name ("" when unknown).
-        var selectedDevice: String
-        /// Currently selected channel index.
-        var selectedChannel: Int
-    }
-
     /// Read the talkback subtree for the Settings ▸ Talkback picker.
     /// nil while no tree has arrived or the helper app section is absent.
     ///
@@ -2255,77 +2075,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setupConsoleWindow() {
         let control = QuartetControlController.shared
         control.onWriteDouble = { [weak self] id, value in
-            guard let self else { return }
+            guard let self else { return false }
             let active = PathIds.active
             let isSpeakerGain = id == active.hwout0Gain
             if self.glue.state == .connected {
-                self.glue.setDouble(id: id, value)
-                // the driver echo of THIS write must not reach the headphones
-                if isSpeakerGain { self.armSpeakerWriteGuard(value) }
-                return
+                let ok = self.glue.setDouble(id: id, value)
+                // The driver echo of THIS write must not reach headphones;
+                // arm the guard only when the write actually landed.
+                if ok, isSpeakerGain { self.armSpeakerWriteGuard(value) }
+                return ok
             }
-            // offline: the known path-ids translate to the vendor requests
-            // (writeGain arms the guard itself for the Main Out target)
+            // Offline: known output path-ids translate to vendor requests.
             if isSpeakerGain {
-                _ = self.writeGain(.mainOut, value)
-                self.gain[.mainOut] = value
-                self.refreshMenu()
-                return
+                let ok = self.writeGain(.mainOut, value)
+                if ok {
+                    self.setGain(.mainOut, value)
+                    self.refreshMenu()
+                }
+                return ok
             }
-            if id == active.hwout1Gain { _ = self.writeGain(.headphones, value); return }
-            // the input preamp gains use their ACTIVE mode's register
+            if id == active.hwout1Gain { return self.writeGain(.headphones, value) }
+            // Input preamp gains use their ACTIVE mode's register. This
+            // callback is retained for path-id callers; the control window's
+            // input actions use onInputGain above.
+            guard self.ensureDirectUSB() else { return false }
             for (input, ids) in active.hwinMicGain where ids == id {
-                _ = self.directUSB.setInputGain(input: UInt16(input), db: value, appMode: 1); return
+                return self.directUSB.setInputGain(input: UInt16(input), db: value, appMode: .mic)
             }
             for (input, ids) in active.hwinInstGain where ids == id {
-                _ = self.directUSB.setInputGain(input: UInt16(input), db: value, appMode: 4); return
+                return self.directUSB.setInputGain(input: UInt16(input), db: value, appMode: .instrument)
             }
-            // 11.7 sweep: the dim LEVEL doesn't exist on the wire (dim is a
-            // bool at 0x40) — the old float writes were a misdecode; drop them
             QBLog.log("transport: no direct mapping for double write (glue offline) — dropped")
+            return false
         }
         // (The routing cards' trim knobs are SOFTWARE trim, applied inside
         // InsertServer's chain. The firmware's line-out trim lives in
         // Settings ▸ Quartet ▸ Outputs, wired in setupSettingsWindow.)
-        control.onWriteBool = { [weak self] id, value in
-            guard let self else { return }
-            if self.glue.state == .connected { self.glue.setBool(id: id, value); return }
-            let active = PathIds.active
-            if id == active.hwout0Mute { _ = self.writeMute(.mainOut, value); return }
-            if id == active.hwout1Mute { _ = self.writeMute(.headphones, value); return }
-            if id == PathIds.dev("identify") { _ = self.tryDirectIdentify(on: value); return }
-            // 11.7 sweep-verified: dim = 0x40, sum = 0x46 (wIndex = the output)
-            // — through writeMonitorFlag so the app copies + the window sweep
-            // stay in step (no glue echo exists offline)
-            if id == active.hwout0Dim { _ = self.writeMonitorFlag(reg: 0x40, output: 0, on: value); return }
-            if id == active.hwout1Dim { _ = self.writeMonitorFlag(reg: 0x40, output: 1, on: value); return }
-            if let sum0 = active.hwout0Sum, id == sum0 { _ = self.writeMonitorFlag(reg: 0x46, output: 0, on: value); return }
-            if let sum1 = active.hwout1Sum, id == sum1 { _ = self.writeMonitorFlag(reg: 0x46, output: 1, on: value); return }
-            // the input-side bools — sweep-verified registers, no ids needed:
-            for (input, ids) in active.hwinPhantom where ids == id {
-                _ = self.directUSB.setInputFlag(0x15, input: UInt16(input), on: value); return
-            }
-            for (input, ids) in active.hwinSoftLimit where ids == id {
-                _ = self.directUSB.setInputFlag(0x11, input: UInt16(input), on: value); return
-            }
-            for (input, ids) in active.hwinPolarity where ids == id {
-                _ = self.directUSB.setInputFlag(0x13, input: UInt16(input), on: value); return
-            }
-            QBLog.log("transport: no direct mapping for bool write (glue offline) — dropped")
-        }
-        control.onWriteInt = { [weak self] id, value in
-            guard let self else { return }
-            // offline: the captured refLevel ids translate to the 0x16 type writes
-            if self.glue.state != .connected {
-                for (input, ids) in PathIds.active.hwinRefLevel where ids == id {
-                    if let raw = DirectUSBClient.deviceByte(forAppMode: Int(value)) {
-                        _ = self.directUSB.setInputType(input: UInt16(input), raw: raw)
-                    }
-                    return
-                }
-            }
-            self.glue.setInt(id: id, value)
-        }
         control.onRequestTree = { [weak self] in self?.glue.requestTree() }
         control.onSeedTree = { [weak self] in self?.lastTree }
         // The sweep's monitor-fader reads keep the app's state truthful —
@@ -2333,8 +2118,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         control.onMonitorGain = { [weak self] o, db in
             guard let self else { return }
             let target = o == 0 ? OutputTarget.mainOut : .headphones
-            guard self.gain[target] != db else { return }
-            self.gain[target] = db
+            guard self.gain(for: target) != db else { return }
+            self.setGain(target, db)
             self.refreshMenu()
         }
         control.onOpenSettings = { [weak self] in self?.settingsWindow.show() }
@@ -2361,58 +2146,128 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             control?.triggerDeviceSweep()
         }
         control.readInputDirect = { [weak self] i, bReq in
+            guard let self, self.glue.state != .connected, self.directUSB.hasSession else {
+                return nil
+            }
             // i ≥ 100 = the monitor slot (i-100); below = the input index
             let idx = i >= 100 ? UInt16(i - 100) : UInt16(i)
-            return self?.directUSB.readInput(input: idx, bRequest: bReq)
+            return self.directUSB.readInput(input: idx, bRequest: bReq)
         }
-        control.isDirectMode = { [weak self] in
+        control.usesDirectTransport = { [weak self] in
             guard let self else { return false }
+            // Read/poll policy only; writes use writeTransport() below.
             return self.glue.state != .connected && self.directUSB.hasSession
         }
-        control.onDirectPhantom = { [weak self] i, on in
-            guard let self else { return false }
-            if self.glue.state == .connected, let id = PathIds.active.hwinPhantom[i] {
-                self.glue.setBool(id: id, on); return true
-            }
-            return self.directUSB.setPhantom(input: UInt16(i), on: on)
-        }
-        control.onDirectInputFlag = { [weak self] reg, i, on in
-            guard let self else { return false }
-            return self.directUSB.setInputFlag(reg, input: UInt16(i), on: on)
-        }
-        // the DIM/∑ toggles offline: dim = 0x40, sum = 0x46 (wIndex = the
-        // output) — no path-id exists without the glue tree's serial
-        control.onDirectOutputFlag = { [weak self] reg, o, on in
-            guard let self, self.ensureDirectUSB() else { return false }
-            let ok = self.directUSB.setOutputFlag(reg, output: UInt16(o), on: on)
-            QBLog.log("transport: directUSB output flag 0x\(String(reg, radix: 16)) out\(o) \(on ? "on" : "off") \(ok ? "ok" : "FAILED")")
-            if ok {
-                self.noteMonitorFlag(reg: reg, output: o, on: on)
-                QuartetControlController.shared.triggerDeviceSweep()
-            }
-            return ok
-        }
-        control.onDirectInputGain = { [weak self] i, v, mode in
-            guard let self, DirectUSBClient.gainRegister(forAppMode: mode) != nil else { return false }
-            if self.glue.state == .connected {
-                let id = mode == 4 ? PathIds.active.hwinInstGain[i] : PathIds.active.hwinMicGain[i]
-                if let id {
-                    self.glue.setDouble(id: id, v)
-                    return true
+        control.onInputPhantom = { [weak self] i, on in
+            guard let self, (0..<4).contains(i) else { return false }
+            switch self.writeTransport() {
+            case .glue:
+                guard let id = PathIds.active.hwinPhantom[i], !id.isEmpty else {
+                    QBLog.log("transport: no Glue phantom id for input \(i + 1)")
+                    return false
                 }
-            }
-            let ok = self.directUSB.setInputGain(input: UInt16(i), db: v, appMode: mode)
-            if !ok { QBLog.log("directUSB: input gain write failed: \(self.directUSB.lastError)") }
-            return ok
-        }
-        control.onDirectInputType = { [weak self] i, v in
-            guard let self, let raw = DirectUSBClient.deviceByte(forAppMode: Int(v)) else {
-                QBLog.log("transport: input \(i + 1) mode \(v) has no direct type mapping")
+                return self.glue.setBool(id: id, on)
+            case .direct:
+                return self.directUSB.setPhantom(input: UInt16(i), on: on)
+            case .unavailable:
+                QBLog.log("transport: no transport for input phantom write")
                 return false
             }
-            let ok = self.directUSB.setInputType(input: UInt16(i), raw: raw)
-            QBLog.log("transport: directUSB input \(i + 1) mode \(v) → 0x16=\(raw) \(ok ? "ok" : "FAILED")")
-            return ok
+        }
+        control.onInputFlag = { [weak self] reg, i, on in
+            guard let self, (0..<4).contains(i) else { return false }
+            let relative: String?
+            switch reg {
+            case 0x11: relative = "softLimit"
+            case 0x13: relative = "polarityInvert"
+            case 0x15: relative = "micSettings/phantom"
+            case 0x44: relative = "group"
+            default: relative = nil
+            }
+            guard let relative else { return false }
+            switch self.writeTransport() {
+            case .glue:
+                guard let id = PathIds.dev("hwin/hwin\(i)/\(relative)") else {
+                    QBLog.log("transport: no Glue id for input \(i + 1) register 0x\(String(reg, radix: 16))")
+                    return false
+                }
+                return self.glue.setBool(id: id, on)
+            case .direct:
+                return self.directUSB.setInputFlag(reg, input: UInt16(i), on: on)
+            case .unavailable:
+                QBLog.log("transport: no transport for input flag write")
+                return false
+            }
+        }
+        control.onOutputFlag = { [weak self] reg, o, on in
+            guard let self, (0..<2).contains(o) else { return false }
+            let active = PathIds.active
+            let id: [UInt8]?
+            switch (reg, o) {
+            case (0x35, 0): id = active.hwout0Mute
+            case (0x35, 1): id = active.hwout1Mute
+            case (0x40, 0): id = active.hwout0Dim
+            case (0x40, 1): id = active.hwout1Dim
+            case (0x46, 0): id = active.hwout0Sum
+            case (0x46, 1): id = active.hwout1Sum
+            default: return false
+            }
+            switch self.writeTransport() {
+            case .glue:
+                guard let id, !id.isEmpty else {
+                    QBLog.log("transport: no Glue output id for register 0x\(String(reg, radix: 16))")
+                    return false
+                }
+                return self.glue.setBool(id: id, on)
+            case .direct:
+                let ok = self.directUSB.setOutputFlag(reg, output: UInt16(o), on: on)
+                if ok {
+                    self.noteMonitorFlag(reg: reg, output: o, on: on)
+                    QuartetControlController.shared.triggerDeviceSweep()
+                }
+                return ok
+            case .unavailable:
+                QBLog.log("transport: no transport for output flag write")
+                return false
+            }
+        }
+        control.onInputGain = { [weak self] i, v, mode in
+            guard let self, (0..<4).contains(i), mode.gainRegister != nil else { return false }
+            switch self.writeTransport() {
+            case .glue:
+                let active = PathIds.active
+                let id = mode == .instrument ? active.hwinInstGain[i] : active.hwinMicGain[i]
+                guard let id, !id.isEmpty else {
+                    QBLog.log("transport: no active-mode Glue gain id for input \(i + 1)")
+                    return false
+                }
+                return self.glue.setDouble(id: id, v)
+            case .direct:
+                let ok = self.directUSB.setInputGain(input: UInt16(i), db: v, appMode: mode)
+                if !ok { QBLog.log("directUSB: input gain write failed: \(self.directUSB.lastError)") }
+                return ok
+            case .unavailable:
+                QBLog.log("transport: no transport for input gain write")
+                return false
+            }
+        }
+        control.onInputType = { [weak self] i, mode in
+            guard let self, (0..<4).contains(i) else { return false }
+            switch self.writeTransport() {
+            case .glue:
+                guard let id = PathIds.active.hwinRefLevel[i], !id.isEmpty else {
+                    QBLog.log("transport: no Glue mode id for input \(i + 1)")
+                    return false
+                }
+                return self.glue.setInt(id: id, Int32(mode.rawValue))
+            case .direct:
+                let ok = self.directUSB.setInputType(input: UInt16(i), raw: mode.deviceByte)
+                QBLog.log("transport: directUSB input \(i + 1) mode \(mode.rawValue) → 0x16=\(mode.deviceByte) \(ok ? "ok" : "FAILED")")
+                return ok
+            case .unavailable:
+                QBLog.log("transport: no transport for input mode write")
+                return false
+            }
         }
         control.isGlueConnected = { [weak self] in
             guard let self else { return false }
@@ -2627,7 +2482,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         settingsWindow.writeHwoutTrim = { [weak self] pair, db in
             guard let self else { return }
-            let db = min(AppDelegate.hwoutTrimMax, max(AppDelegate.hwoutTrimMin, db))
+            let db = min(GainDomain.hardwareTrimMax, max(GainDomain.hardwareTrimMin, db))
             if self.glue.state == .connected {
                 for h in Self.hwoutTrimNodes[pair] ?? [] {
                     guard let id = PathIds.dev("hwout/\(h)/trim") else { continue }

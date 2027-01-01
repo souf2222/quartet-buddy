@@ -1,5 +1,8 @@
 # Quartet Buddy — Overhaul TODO
 
+## Verification
+- [x] Hardware-free protocol/state regression suite: run `QuartetBuddy/Tests/run.sh`; the app and tests share `QuartetBuddy/Sources/sources.txt`.
+
 ## Phase 1 — Knob fundamentals
 - [x] 1.1 Center the value text inside the knob
 - [x] 1.2 Double-click knob to type a value (Enter commits, Esc/click-away cancels)

@@ -243,25 +243,31 @@ final class DirectUSBClient {
     /// The active preamp register for an app input mode: Mic uses 0x34 and
     /// Instrument uses 0x3e. Line modes do not have a preamp gain register.
     static func gainRegister(forAppMode app: Int) -> UInt8? {
-        switch app { case 1: return 0x34; case 4: return 0x3e; default: return nil }
+        InputMode(rawValue: app)?.gainRegister
+    }
+
+    /// Clamp before converting to Int: finite but enormous values must not
+    /// trap, and NaN/infinity must be rejected rather than guessed.
+    static func gainByte(for db: Double) -> UInt8? {
+        guard db.isFinite else { return nil }
+        let clamped = min(max(db, 0), 75)
+        return UInt8(clamped.rounded())
     }
 
     /// An input's preamp gain, using the register for the ACTIVE mode.
-    /// `appMode` defaults to Mic for compatibility with existing callers;
-    /// pass 4 for Instrument. The preamp range is 0…75 dB UP, so the byte is
-    /// |dB| (not the mixer's dB+48 encoding).
+    /// `appMode` is required: line and unknown modes cannot silently target
+    /// Mic. The preamp range is 0…75 dB UP, so the byte is |dB|.
     @discardableResult
-    func setInputGain(input: UInt16, db: Double, appMode: Int = 1) -> Bool {
-        guard let dev = device, db.isFinite,
-              let bRequest = Self.gainRegister(forAppMode: appMode) else { return false }
+    func setInputGain(input: UInt16, db: Double, appMode: InputMode) -> Bool {
+        guard let dev = device, let bRequest = appMode.gainRegister,
+              let byte = Self.gainByte(for: db) else { return false }
         var req = IOUSBDeviceRequest()
         req.bmRequestType = 0x40
         req.bRequest = bRequest
         req.wValue = 0
         req.wIndex = input
         req.wLength = 1
-        let clamped = Swift.max(0, Swift.min(75, Int(db.rounded())))
-        let d = NSMutableData(bytes: [UInt8(clamped)], length: 1)
+        let d = NSMutableData(bytes: [byte], length: 1)
         do {
             try sendSync(dev, req, data: d, timeout: 0.5)
             return true
@@ -276,10 +282,10 @@ final class DirectUSBClient {
     /// the device's 0x16 TYPE byte. COMPLETE, touchscreen-verified 11/7
     /// across three hardware switches: 0=+4dBu, 1=−10dBV, 2=Mic, 3=Instrument.
     static func deviceByte(forAppMode app: Int) -> UInt8? {
-        switch app { case 1: return 2; case 2: return 0; case 3: return 1; case 4: return 3; default: return nil }
+        InputMode(rawValue: app)?.deviceByte
     }
-    static func appMode(forDeviceByte b: UInt8) -> Int {
-        switch b { case 0: return 2; case 1: return 3; case 2: return 1; case 3: return 4; default: return 1 }
+    static func appMode(forDeviceByte b: UInt8) -> InputMode? {
+        InputMode.fromDeviceByte(b)
     }
 
     // MARK: HID event watcher — the encoder + touchscreen are a HID device

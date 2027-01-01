@@ -25,7 +25,9 @@ compressor = zlib.compressobj(wbits=-15)
 (root / "large.raw").write_bytes(compressor.compress(large) + compressor.flush())
 PY
 
-sources=$(find Sources -maxdepth 1 -name '*.swift' ! -name 'main.swift' -print | sort)
+# Use the app's manifest (minus its top-level main.swift) so build and test
+# source discovery cannot drift apart.
+sources=$(sed 's|^|Sources/|' Sources/sources.txt | grep -v '^Sources/main.swift$')
 # Compression is auto-linked by the Swift driver on the supported macOS SDK;
 # do not pass -framework Compression (some SDKs do not ship that umbrella).
 swiftc $sources Tests/main.swift \

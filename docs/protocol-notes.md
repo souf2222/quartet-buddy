@@ -348,3 +348,28 @@ Accepted but NOT hardware-visible:
   the session with `trim_ab.py`-style inline writes. Baseline restored
   to 0.0 after every test.
 
+## Direct USB register map (standalone mode)
+
+When ApogeeGlue is not connected, `DirectUSBClient` uses endpoint-0 vendor
+requests directly on the Quartet. The control window polls the same registers
+that its writes target; mode selection is shared through `InputMode`.
+
+| bRequest | Meaning | Input/output index and value |
+| --- | --- | --- |
+| `0x34` | Mic preamp gain | input index; one byte, 0…75 dB |
+| `0x3e` | Instrument preamp gain | input index; one byte, 0…75 dB |
+| `0x16` | Analog input type | input index; 0 = +4 dBu, 1 = −10 dBV, 2 = Mic, 3 = Instrument |
+| `0x44` | Input ganging group bit | input index; 0/1 |
+| `0x15` | +48V phantom | input index; 0/1 |
+| `0x11` | Soft limit | input index; 0/1 |
+| `0x13` | Polarity inversion | input index; 0/1 |
+| `0x33` / `0x35` | Monitor gain / mute | output index; gain byte / 0/1 |
+| `0x40` / `0x46` | Monitor dim / sum | output index; 0/1 |
+
+A Mic input reads/writes `0x34`; an Instrument input reads/writes `0x3e`.
+Line and unknown modes have no preamp gain register and must not fall back to
+Mic. Gain bytes outside 0…75 are ignored rather than adopted as live state.
+The historical reverse-engineering notes remain in
+[`standalone-plan.md`](standalone-plan.md); this table is the maintained
+reference for the app's standalone transport.
+

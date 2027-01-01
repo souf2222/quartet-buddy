@@ -10,6 +10,12 @@ func readFixture(_ directory: String, _ name: String) throws -> Data {
     try Data(contentsOf: URL(fileURLWithPath: directory + "/" + name))
 }
 
+func joined(_ pieces: [Data]) -> Data {
+    var result = Data()
+    for piece in pieces { result.append(piece) }
+    return result
+}
+
 let directory = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "/tmp"
 
 do {
@@ -61,6 +67,47 @@ do {
         expect(actual == expected, "decompression mismatch for \(compressed)")
     }
 
+    // Frame splitting must resynchronize without swallowing a later valid
+    // frame, including partial and checksum-bad inputs.
+    let parserPayload = GlueProtocol.encode(VTSRecord(type: VTSType.setProperty.rawValue,
+                                                       flag: false, data: Data([1, 2, 3])))
+    let parserFrame = GlueProtocol.wrapJuce(parserPayload)
+    let split = parserFrame.count / 2
+    let partial = Data(parserFrame.prefix(split))
+    let partialResult = GlueFrameParser.parse(partial)
+    expect(partialResult.frames.isEmpty, "partial frame was emitted")
+    expect(partialResult.remaining == partial, "partial frame was discarded")
+    let completed = GlueFrameParser.parse(joined([
+        partialResult.remaining, Data(parserFrame.dropFirst(split)), parserFrame
+    ]))
+    expect(completed.frames == [parserPayload, parserPayload],
+           "partial frame did not resume into both valid frames")
+
+    var invalidLength = Data()
+    invalidLength.appendLE(GlueProtocol.juceMagic)
+    invalidLength.appendLE(UInt32(0))
+    let invalidResult = GlueFrameParser.parse(joined([
+        invalidLength, Data([0xAA, 0xBB]), parserFrame
+    ]))
+    expect(invalidResult.frames == [parserPayload],
+           "invalid length swallowed the following valid frame")
+
+    var plausibleBadLength = Data()
+    plausibleBadLength.appendLE(GlueProtocol.juceMagic)
+    plausibleBadLength.appendLE(UInt32(1000))
+    let plausibleResult = GlueFrameParser.parse(joined([
+        plausibleBadLength, Data([0xCC]), parserFrame
+    ]))
+    expect(plausibleResult.frames == [parserPayload],
+           "plausible corrupt length swallowed the following valid frame")
+
+    var badPayload = parserPayload
+    badPayload[badPayload.index(before: badPayload.endIndex)] ^= 1
+    let badFrame = GlueProtocol.wrapJuce(badPayload)
+    let checksumResult = GlueFrameParser.parse(joined([badFrame, Data([0x99]), parserFrame]))
+    expect(checksumResult.frames == [parserPayload],
+           "checksum-bad frame was emitted or swallowed the valid successor")
+
     // Direct-input mode/register mappings are pure and hardware-independent.
     expect(DirectUSBClient.gainRegister(forAppMode: 1) == 0x34, "Mic gain register")
     expect(DirectUSBClient.gainRegister(forAppMode: 4) == 0x3e, "Instrument gain register")
@@ -71,6 +118,57 @@ do {
     expect(DirectUSBClient.deviceByte(forAppMode: 3) == 1, "-10 type mapping")
     expect(DirectUSBClient.deviceByte(forAppMode: 4) == 3, "Instrument type mapping")
     expect(DirectUSBClient.deviceByte(forAppMode: 99) == nil, "invalid type mapping")
+    expect(InputMode.mic.gainRegister == 0x34 && InputMode.instrument.gainRegister == 0x3e,
+           "InputMode register map")
+    expect(InputMode.plus4.gainRegister == nil && InputMode.minus10.gainRegister == nil,
+           "line modes must not select a preamp register")
+    expect(InputMode.fromDeviceByte(99) == nil, "unknown device type became a mode")
+    expect(DirectUSBClient.appMode(forDeviceByte: 99) == nil,
+           "unknown device byte fell back to Mic")
+    expect(DirectUSBClient.gainByte(for: 1e300) == 75, "huge gain did not clamp safely")
+    expect(DirectUSBClient.gainByte(for: -1e300) == 0, "huge negative gain did not clamp safely")
+    expect(DirectUSBClient.gainByte(for: .nan) == nil, "NaN gain accepted")
+    expect(DirectUSBClient.gainByte(for: .infinity) == nil, "infinite gain accepted")
+
+    // Direct readback is mode-aware and range-checked without hardware.
+    var instrument = InputState()
+    instrument.refLevel = .instrument
+    instrument.micGain = 12
+    expect(instrument.applyDirectRead(0x3e, 33), "Instrument readback rejected")
+    expect(instrument.instGain == 33 && instrument.micGain == 12,
+           "Instrument readback changed the wrong gain field")
+    expect(!instrument.applyDirectRead(0x34, 44), "Mic register accepted in Instrument mode")
+    expect(instrument.instGain == 33 && instrument.micGain == 12,
+           "cross-mode readback changed state")
+    expect(!instrument.applyDirectRead(0x3e, 76), "out-of-range gain byte accepted")
+    expect(instrument.instGain == 33, "invalid gain byte changed state")
+    expect(!instrument.applyDirectRead(0x16, 99), "unknown type byte accepted")
+    var unknown = InputState()
+    expect(!unknown.applyDirectRead(0x34, 20), "unknown mode fell back to Mic gain")
+    expect(unknown.micGain == nil && unknown.instGain == nil,
+           "unknown mode invented a gain reading")
+
+    // Unknown toggle/group state is never coerced to OFF.
+    expect(QuartetControlController.toggleAccessibilityValue(nil) == "unknown",
+           "nil toggle accessibility value became off")
+    expect(QuartetControlController.toggleAccessibilityValue(false) == "off",
+           "known false toggle became unknown")
+    expect(QuartetControlController.knownPairGroup(nil, false) == nil,
+           "unknown pair group became a known state")
+    expect(QuartetControlController.knownPairGroup(true, false) == nil,
+           "disagreeing pair group became a known state")
+    expect(QuartetControlController.knownPairGroup(false, false) == false,
+           "known unlinked pair became unknown")
+    expect(QuartetControlController.knownPairGroup(true, true) == true,
+           "known linked pair became unknown")
+
+    // Auto Gain records a requested gain only after a successful write.
+    let writeSession = AutoGainEngine.Session(params: AutoGainEngine.StartParams(
+        input: 0, activeGainId: [], refLevelId: nil, currentGain: 10))
+    expect(!writeSession.recordWrite(20, succeeded: false) && writeSession.lastWrittenGain == 10,
+           "failed Auto Gain write was recorded as applied")
+    expect(writeSession.recordWrite(20, succeeded: true) && writeSession.lastWrittenGain == 20,
+           "successful Auto Gain write was not recorded")
 
     // Missing properties stay unknown; real zero/false values do not.
     let props: [String: Any] = ["zero": 0, "false": false, "string": "2"]
@@ -79,9 +177,9 @@ do {
     expect(GlueClient.intProp(["props": props], "string") == 2, "numeric string parsing")
     expect(GlueClient.intProp(["props": props], "missing") == nil, "missing property became a value")
     expect(GlueClient.doubleProp(["props": props], "missing") == nil, "missing double became a value")
-    expect(AppDelegate.isValidDB(-64) && AppDelegate.isValidDB(0), "valid fader endpoints rejected")
-    expect(!AppDelegate.isValidDB(.nan), "NaN fader accepted")
-    expect(!AppDelegate.isValidDB(-255), "driver sentinel accepted")
+    expect(GainDomain.isValidDB(-64) && GainDomain.isValidDB(0), "valid fader endpoints rejected")
+    expect(!GainDomain.isValidDB(.nan), "NaN fader accepted")
+    expect(!GainDomain.isValidDB(-255), "driver sentinel accepted")
 
     // Published path-id vectors guard the descriptor-hash implementation.
     expect(PathIds.hash("/dev/quartet1528B15CEE547FA/hwout/hwout0/gain")

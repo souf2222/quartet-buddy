@@ -291,7 +291,7 @@ final class InsertServer: NSObject {
             }
             let savedTrim = UserDefaults.standard.double(forKey: Self.trimKey(i))
             if savedTrim != 0 {
-                p.trim = Float(min(6, max(-64, savedTrim)))
+                p.trim = Float(min(GainDomain.softwareTrimMax, max(GainDomain.softwareTrimMin, savedTrim)))
             }
             // migrate the v1 single-plugin settings to pair 0
             if i == 0, UserDefaults.standard.string(forKey: Self.pluginKey(0)) == nil,

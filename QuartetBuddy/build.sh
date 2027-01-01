@@ -51,30 +51,10 @@ cat > "$BUNDLE/Contents/Info.plist" << 'PLIST'
 </plist>
 PLIST
 
-swiftc -O \
-    "$SRC/main.swift" \
-    "$SRC/AppDelegate.swift" \
-    "$SRC/GlueProtocol.swift" \
-    "$SRC/GlueClient.swift" \
-    "$SRC/DirectUSBClient.swift" \
-    "$SRC/DeviceLookup.swift" \
-    "$SRC/HotKey.swift" \
-    "$SRC/HotKeyRecorder.swift" \
-    "$SRC/Shortcuts.swift" \
-    "$SRC/MidiWatcher.swift" \
-    "$SRC/QBLog.swift" \
-    "$SRC/AutoGain.swift" \
-    "$SRC/AdatGain.swift" \
-    "$SRC/LogoIcon.swift" \
-    "$SRC/QuartetPresence.swift" \
-    "$SRC/OSVolumeMirror.swift" \
-    "$SRC/InsertServer.swift" \
-    "$SRC/QuartetWindow.swift" \
-    "$SRC/QuartetControlWindow.swift" \
-    "$SRC/SettingsUI.swift" \
-    "$SRC/SettingsWindow.swift" \
-    "$SRC/MixerUI.swift" \
-    "$SRC/UserDefaultsKeys.swift" \
+# One manifest is shared by the app build and the hardware-free tests so a
+# newly extracted source file cannot be omitted from just one of them.
+sources=$(sed "s|^|$SRC/|" "$SRC/sources.txt")
+swiftc -O $sources \
     -framework AppKit -framework CoreAudio -framework CoreMIDI \
     -framework Carbon -framework Foundation -framework IOKit \
     -o "$BUNDLE/Contents/MacOS/$APPNAME"
