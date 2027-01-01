@@ -246,6 +246,16 @@ final class DirectUSBClient {
         InputMode(rawValue: app)?.gainRegister
     }
 
+    /// Protocol boolean registers contain exactly 0 or 1. Other bytes are
+    /// corrupt/unknown and must not be coerced to true by `value != 0`.
+    static func boolean(fromByte byte: UInt8) -> Bool? {
+        switch byte {
+        case 0: return false
+        case 1: return true
+        default: return nil
+        }
+    }
+
     /// Clamp before converting to Int: finite but enormous values must not
     /// trap, and NaN/infinity must be rejected rather than guessed.
     static func gainByte(for db: Double) -> UInt8? {

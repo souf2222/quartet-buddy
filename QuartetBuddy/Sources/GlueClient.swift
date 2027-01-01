@@ -33,6 +33,10 @@ final class GlueClient: NSObject, StreamDelegate {
     // main, stream delegates are scheduled on main (and re-marshal defensively),
     // and send(_:) synchronously marshals from other threads so its Boolean
     // result describes the actual write rather than a queued intent.
+    // INVARIANT: no thread that the main thread waits on may call send(_:).
+    // A main → foreign-thread sync wait combined with send's foreign → main
+    // sync wait would deadlock; callers must use asynchronous main dispatch
+    // for that dependency instead.
 
     // MARK: connection
 
@@ -232,15 +236,10 @@ final class GlueClient: NSObject, StreamDelegate {
     private var sawMeter = false
 
     private func handleFrame(_ payload: Data) {
-        guard let (record, _) = GlueProtocol.decodeOne(payload) else {
-            QBLog.log("glue: frame decode failed (\(payload.count) bytes)")
-            return
-        }
-        guard record.checksumOK else {
-            // A corrupted record must not reach the tree/property handlers:
-            // accepting it can turn a transport error into a bogus hardware
-            // state update (or a write to the wrong path).
-            QBLog.log("glue: checksum FAILED — frame dropped")
+        // A frame must contain exactly one complete, checksum-valid record.
+        // Trailing bytes or a partially decoded record never reach handlers.
+        guard let record = GlueProtocol.decodeExact(payload) else {
+            QBLog.log("glue: frame decode/exact-length/checksum failed (\(payload.count) bytes) — frame dropped")
             return
         }
         if record.type == VTSType.meterData.rawValue {
@@ -320,6 +319,23 @@ extension GlueClient {
     static func intProp(_ node: [String: Any]?, _ name: String) -> Int? {
         guard let props = (node?["props"] as? [String: Any]) else { return nil }
         return intIn(props, name)
+    }
+
+    /// Tree boolean properties are protocol 0/1 values. Invalid integers
+    /// remain unknown instead of being coerced to false.
+    static func boolProp(_ node: [String: Any]?, _ name: String) -> Bool? {
+        guard let props = (node?["props"] as? [String: Any]) else { return nil }
+        return boolIn(props, name)
+    }
+
+    /// Raw-props counterpart used by Settings' touchscreen flags.
+    static func boolIn(_ props: [String: Any], _ name: String) -> Bool? {
+        guard let value = intIn(props, name) else { return nil }
+        switch value {
+        case 0: return false
+        case 1: return true
+        default: return nil
+        }
     }
 
     /// Over a raw props dictionary (no node wrapper) — handles bool-typed,

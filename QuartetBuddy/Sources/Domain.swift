@@ -70,6 +70,26 @@ enum GainDomain {
         db.isFinite && db >= minDB - 1 && db <= maxDB + 1
     }
 
+    /// Preamp gain is a positive 0…75 dB value, unlike the attenuating
+    /// monitor faders. Invalid tree/event readings must not replace state.
+    static func isValidInputGain(_ db: Double) -> Bool {
+        db.isFinite && db >= 0 && db <= 75
+    }
+
+    /// Decode a direct-USB output gain byte (|dB|) without inventing a value
+    /// for sentinels such as 0xFF. Nil means failed/unknown, not 0 dB.
+    static func outputGain(fromByte byte: UInt8) -> Double? {
+        let db = -Double(byte)
+        return isValidDB(db) ? db : nil
+    }
+
+    /// Menu/tooltip presentation never turns unknown or corrupt state into
+    /// a real zero. A known zero still renders as 0.0 dB.
+    static func displayDB(_ db: Double?) -> String {
+        guard let db, isValidDB(db) else { return "—" }
+        return String(format: "%.1f dB", db)
+    }
+
     /// The driver's key-grid step for a dB value.
     static func gridStep(_ db: Double) -> Int {
         let norm = (db - minDB) / (maxDB - minDB)

@@ -3,6 +3,10 @@ import Foundation
 /// One observable device-state store shared by AppDelegate (menu, shortcuts,
 /// and the OS mirror) and QuartetControlController. Their computed properties
 /// and state helpers forward to this store; they are not competing copies.
+///
+/// Ownership contract: all reads and writes are main-thread confined. A
+/// background USB sweep must snapshot any state it needs on main before
+/// dispatching, then apply the read-back on main.
 final class DeviceState {
     static let shared = DeviceState()
 
@@ -15,16 +19,38 @@ final class DeviceState {
     /// and the control window both read and write these same MonitorStates.
     var monitors: [MonitorState] = [.init(), .init()]
 
-    private init() {}
+    init() {}
 
-    /// State mutators on AppDelegate and the controller call this after a
-    /// writeback, so every consumer observes the same state changes.
+    /// Commit one logical state change and notify once. Unchanged arrays or
+    /// flags are deliberately cheap: an idle sweep must not trigger a full
+    /// menu/settings/window reconcile.
+    func update(inputs newInputs: [InputState]? = nil,
+                monitors newMonitors: [MonitorState]? = nil,
+                gainKnown newGainKnown: Bool? = nil) {
+        var changed = false
+        if let newInputs, newInputs != inputs {
+            inputs = newInputs
+            changed = true
+        }
+        if let newMonitors, newMonitors != monitors {
+            monitors = newMonitors
+            changed = true
+        }
+        if let newGainKnown, newGainKnown != gainKnown {
+            gainKnown = newGainKnown
+            changed = true
+        }
+        if changed { notify() }
+    }
+
+    /// Explicit notification for a caller that already performed a logical
+    /// mutation. New code should prefer `update` so equality is checked.
     func notify() {
         onChange?()
     }
 }
 
-struct InputState {
+struct InputState: Equatable {
     var name: String?
     var refLevel: InputMode?
     var micGain: Double?
@@ -66,23 +92,23 @@ struct InputState {
             refLevel = mode
             return true
         case 0x15:
-            let newValue = value != 0
-            guard phantom != newValue else { return false }
+            guard let newValue = DirectUSBClient.boolean(fromByte: value),
+                  phantom != newValue else { return false }
             phantom = newValue
             return true
         case 0x11:
-            let newValue = value != 0
-            guard softLimit != newValue else { return false }
+            guard let newValue = DirectUSBClient.boolean(fromByte: value),
+                  softLimit != newValue else { return false }
             softLimit = newValue
             return true
         case 0x13:
-            let newValue = value != 0
-            guard polarity != newValue else { return false }
+            guard let newValue = DirectUSBClient.boolean(fromByte: value),
+                  polarity != newValue else { return false }
             polarity = newValue
             return true
         case 0x44:
-            let newValue = value != 0
-            guard group != newValue else { return false }
+            guard let newValue = DirectUSBClient.boolean(fromByte: value),
+                  group != newValue else { return false }
             group = newValue
             return true
         default:
@@ -92,9 +118,40 @@ struct InputState {
 }
 
 /// Monitor outputs: 0 = Main Out (speakers), 1 = Headphones.
-struct MonitorState {
+struct MonitorState: Equatable {
     var gain: Double?
     var mute: Bool?
     var dim: Bool?
     var sum: Bool?
+
+    /// Pure output-side counterpart to InputState.applyDirectRead. Invalid
+    /// gain sentinels and non-0/1 flag bytes leave the last-known state intact.
+    @discardableResult
+    mutating func applyDirectRead(_ register: UInt8, _ value: UInt8) -> Bool {
+        switch register {
+        case 0x33:
+            guard let db = GainDomain.outputGain(fromByte: value), gain != db else {
+                return false
+            }
+            gain = db
+            return true
+        case 0x35:
+            guard let newValue = DirectUSBClient.boolean(fromByte: value),
+                  mute != newValue else { return false }
+            mute = newValue
+            return true
+        case 0x40:
+            guard let newValue = DirectUSBClient.boolean(fromByte: value),
+                  dim != newValue else { return false }
+            dim = newValue
+            return true
+        case 0x46:
+            guard let newValue = DirectUSBClient.boolean(fromByte: value),
+                  sum != newValue else { return false }
+            sum = newValue
+            return true
+        default:
+            return false
+        }
+    }
 }

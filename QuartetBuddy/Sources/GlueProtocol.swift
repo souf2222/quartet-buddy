@@ -85,6 +85,35 @@ enum GlueProtocol {
         let checksumOK: Bool
     }
 
+    /// The total record length declared by a VTS header. `nil` means the
+    /// header is truncated or has an invalid size mask; callers can use this
+    /// to distinguish a corrupt JUCE length before the whole frame arrives.
+    static func recordLength(in data: Data) -> Int? {
+        guard data.count >= 3 else { return nil }
+        let b0 = data[data.startIndex]
+        let sizeLen: Int
+        switch b0 & 0xC0 {
+        case 0x00: sizeLen = 1
+        case 0x40: sizeLen = 2
+        case 0x80: sizeLen = 4
+        default: return nil
+        }
+        guard data.count >= 2 + sizeLen else { return nil }
+        var size: UInt32 = 0
+        for i in stride(from: sizeLen - 1, through: 0, by: -1) {
+            size = (size << 8) | UInt32(data[data.startIndex + 1 + i])
+        }
+        return 1 + sizeLen + 1 + Int(size) + 1
+    }
+
+    /// Whether the record's size mask is one of the three defined encodings.
+    /// This is separate from `recordLength` so a truncated valid header is not
+    /// mistaken for a corrupt one while a partial frame is still arriving.
+    static func recordHeaderMaskIsValid(_ data: Data) -> Bool {
+        guard let b0 = data.first else { return false }
+        return b0 & 0xC0 != 0xC0
+    }
+
     /// Decode one record from `data` starting at offset 0. Returns record + bytes consumed.
     static func decodeOne(_ data: Data) -> (ParsedRecord, Int)? {
         guard data.count >= 3 else { return nil }
@@ -122,6 +151,16 @@ enum GlueProtocol {
                              flag: flag,
                              data: Data(body),
                              checksumOK: expectKey == keybyte && expectChk == chk), total)
+    }
+
+    /// Decode exactly one complete, checksum-valid record. A valid record
+    /// followed by trailing bytes is not a complete frame: the declared JUCE
+    /// payload must be consumed exactly, not partially accepted.
+    static func decodeExact(_ data: Data) -> ParsedRecord? {
+        guard let decoded = decodeOne(data),
+              decoded.1 == data.count,
+              decoded.0.checksumOK else { return nil }
+        return decoded.0
     }
 
     // MARK: JUCE frame

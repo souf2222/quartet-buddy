@@ -128,7 +128,7 @@ the app re-registers itself automatically on the next launch.
   window's **Outputs & Routing** section.
 - **New Quartet:** plug it in and it just works — no setup wizard and
   nothing to capture. Path-ids are computed from the device serial using
-  a Java31 string hash (`PathIds` in `AppDelegate.swift`; see
+  a Java31 string hash (`PathIds` in `QuartetBuddy/Sources/PathIds.swift`; see
   [`docs/protocol-notes.md`](docs/protocol-notes.md)), so every Quartet
   works out of the box.
 - **Talkback:** *Turn Talkback On* to test, then record the *Talkback Hotkey*

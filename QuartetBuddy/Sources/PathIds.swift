@@ -82,7 +82,7 @@ enum PathIds {
     // (outputs, both gain modes, phantom, soft limit, polarity, ref level),
     // plus a live write test against a never-captured id (hwin2.softLimit).
     // Consequence: every id for ANY Quartet is computable from the serial —
-    // no capture wizard, no Learn mode, nothing.
+    // no required capture wizard. Learn is only a legacy in-memory override.
     static func hash(_ path: String) -> [UInt8] {
         var h: Int32 = 0
         for b in path.utf8 { h = h &* 31 &+ Int32(b) }
@@ -153,28 +153,23 @@ enum PathIds {
         }
     }
 
-    /// Legacy capture endpoint. The hash formula computes every id now, so
-    /// captured tables are never stored or consulted — this is a no-op
-    /// re-select kept for the one internal `learn` caller.
-    static func adopt(table: DeviceTable, for serial: String) {
-        select(serial: serial)  // computed tables ignore the passed table anyway
-    }
-
-    /// Assign a newly captured id to a console-window control and persist it
-    /// (Quartet Console Learn mode). Key format: "hwinMicGain.2" for input
-    /// controls (input index suffix) or "hwout0Sum" / "hwout0Gain" for output
-    /// properties. Unknown keys are ignored.
+    /// Assign a newly captured id to the active in-memory table (Quartet
+    /// Console Learn mode). Key format: "hwinMicGain.2" for input controls
+    /// (input index suffix) or "hwout0Sum" / "hwout0Gain" for output
+    /// properties. Unknown keys and out-of-range input indexes are ignored.
+    /// The value is NOT persisted: selecting another serial recomputes the
+    /// table from the hash formula.
     static func learn(id: [UInt8], key: String) {
         var t = active
         let parts = key.split(separator: ".").map(String.init)
         let idx = parts.count > 1 ? Int(parts[1]) ?? -1 : -1
         switch parts[0] {
-        case "hwinRefLevel" where idx >= 0: t.hwinRefLevel[idx] = id
-        case "hwinMicGain" where idx >= 0: t.hwinMicGain[idx] = id
-        case "hwinInstGain" where idx >= 0: t.hwinInstGain[idx] = id
-        case "hwinPhantom" where idx >= 0: t.hwinPhantom[idx] = id
-        case "hwinSoftLimit" where idx >= 0: t.hwinSoftLimit[idx] = id
-        case "hwinPolarity" where idx >= 0: t.hwinPolarity[idx] = id
+        case "hwinRefLevel" where (0..<4).contains(idx): t.hwinRefLevel[idx] = id
+        case "hwinMicGain" where (0..<4).contains(idx): t.hwinMicGain[idx] = id
+        case "hwinInstGain" where (0..<4).contains(idx): t.hwinInstGain[idx] = id
+        case "hwinPhantom" where (0..<4).contains(idx): t.hwinPhantom[idx] = id
+        case "hwinSoftLimit" where (0..<4).contains(idx): t.hwinSoftLimit[idx] = id
+        case "hwinPolarity" where (0..<4).contains(idx): t.hwinPolarity[idx] = id
         case "hwout0Sum": t.hwout0Sum = id
         case "hwout1Sum": t.hwout1Sum = id
         case "hwout1Dim": t.hwout1Dim = id
@@ -185,12 +180,8 @@ enum PathIds {
         case "hwout0Dim": t.hwout0Dim = id
         default: return
         }
-        if let serial = activeSerial {
-            adopt(table: t, for: serial)
-        } else {
-            active = t
-        }
-        QBLog.log("path-ids: learned \(key) = \(t.hex(id))")
+        active = t
+        QBLog.log("path-ids: learned \(key) = \(t.hex(id)) (in memory until another serial is selected)")
     }
 }
 

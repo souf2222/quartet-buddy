@@ -163,7 +163,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
     }
 
     func refresh() {
-        guard window != nil else { return }
+        // A hidden settings window must not rebuild pages or perform
+        // synchronous USB mixer reads on the main thread.
+        guard window != nil, window?.isVisible == true else { return }
         rebuildTalkback()
         refreshTalkbackSource()
         rebuildProcessing()
@@ -1083,14 +1085,16 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
         touchscreenSyncing = true
         defer { touchscreenSyncing = false }
         for (key, check) in touchscreenChecks {
-            if let props, let v = GlueClient.intIn(props, key) {
-                check.state = v == 1 ? .on : .off
+            if let props, let value = GlueClient.boolIn(props, key) {
+                check.state = value ? .on : .off
                 check.isEnabled = true
-            } else if let v = readFlagDirect?(key) {
-                // 11.7 offline: the device answers the flag registers directly
-                check.state = v != 0 ? .on : .off
+            } else if let v = readFlagDirect?(key),
+                      let value = DirectUSBClient.boolean(fromByte: v) {
+                // 11.7 offline: only protocol 0/1 bytes are valid flags.
+                check.state = value ? .on : .off
                 check.isEnabled = true
             } else {
+                // Invalid/missing readings stay unknown, not a guessed OFF.
                 check.isEnabled = false
             }
         }
@@ -1561,6 +1565,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
     /// the pan derives from the L/R difference.
     private func refreshMixers() {
         guard !mixerStrips.isEmpty else { return }
+        guard window?.isVisible == true || mixerWindow?.isVisible == true else { return }
         mixerSuppress = true
         defer { mixerSuppress = false }
         let plane = mixerPlane

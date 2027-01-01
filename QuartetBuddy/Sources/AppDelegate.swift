@@ -42,8 +42,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func updateMonitors(_ transform: (inout [MonitorState]) -> Void) {
         var monitors = deviceState.monitors
         transform(&monitors)
-        deviceState.monitors = monitors
-        deviceState.notify()
+        deviceState.update(monitors: monitors)
     }
 
     private func gain(for target: OutputTarget) -> Double? {
@@ -51,6 +50,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func setGain(_ target: OutputTarget, _ value: Double?) {
+        // Never commit an invalid/missing reading as a real fader value.
+        guard let value, GainDomain.isValidDB(value) else { return }
         updateMonitors { monitors in
             if target == .mainOut { monitors[0].gain = value } else { monitors[1].gain = value }
         }
@@ -64,6 +65,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updateMonitors { monitors in
             if target == .mainOut { monitors[0].mute = value } else { monitors[1].mute = value }
         }
+    }
+
+    /// Glue boolean events contain exactly one 0/1 byte; anything else is
+    /// unknown and must not become a false toggle by coercion.
+    private func eventBool(_ event: GlueClient.SetPropertyEvent) -> Bool? {
+        guard event.value.count == 1, let byte = event.value.first else { return nil }
+        return DirectUSBClient.boolean(fromByte: byte)
     }
 
     var talkbackOn = false
@@ -94,10 +102,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// enforce the macOS slider from the pre-tree defaults).
     private var gainKnown: Bool {
         get { deviceState.gainKnown }
-        set {
-            deviceState.gainKnown = newValue
-            deviceState.notify()
-        }
+        set { deviceState.update(gainKnown: newValue) }
     }
     /// Last level enforced per output — the glue stream echoes BOTH
     /// outputs' gains every tree (2 s), and a single scalar dedupe made
@@ -313,9 +318,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var readGain: [OutputTarget: Double] = [:]
         for (target, ch) in [(OutputTarget.mainOut, 0), (.headphones, 1)] {
             if let v = directUSB.readInput(input: UInt16(ch), bRequest: 0x33) {
-                readGain[target] = -Double(v)
-                if v != 0 { bothZero = false }
-                QBLog.log(String(format: "mirror: %@ fader read %.0f dB (0x33)", target.rawValue, -Double(v)))
+                if let db = GainDomain.outputGain(fromByte: v) {
+                    readGain[target] = db
+                    if db != 0 { bothZero = false }
+                    QBLog.log(String(format: "mirror: %@ fader read %.0f dB (0x33)", target.rawValue, db))
+                } else {
+                    anyReadFailed = true
+                    QBLog.log("mirror: \(target.rawValue) fader read (0x33) INVALID byte 0x\(String(v, radix: 16)) — retained unknown")
+                }
             } else {
                 anyReadFailed = true
                 QBLog.log("mirror: \(target.rawValue) fader read (0x33) FAILED — device briefly busy after the session open?")
@@ -459,7 +469,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         let target = selectedOutput
-        let current = gain(for: target) ?? 0
+        guard let current = gain(for: target), GainDomain.isValidDB(current) else {
+            QBLog.log("mirror: dropped \(db) dB — the target's current gain is unknown")
+            return
+        }
         if abs(db - current) <= 0.5 {
             QBLog.log(String(format: "mirror: osSliderMoved %.1f dB == target's current (%@) — own echo, skipped", db, target.rawValue))
         } else {
@@ -588,8 +601,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// device is unreachable.
     private func speakerMuteFromDevice() -> Bool? {
         guard glue.state != .connected, directUSB.opened else { return nil }
-        guard let v = directUSB.readInput(input: 0, bRequest: 0x35) else { return nil }
-        return v != 0
+        guard let v = directUSB.readInput(input: 0, bRequest: 0x35),
+              let muted = DirectUSBClient.boolean(fromByte: v) else { return nil }
+        return muted
     }
 
     /// The property's previous value (every delivered event updates it,
@@ -609,8 +623,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// user's macOS selection. Nil when the device is unreachable.
     private func speakerLevelFromDevice() -> Double? {
         guard glue.state != .connected, directUSB.opened else { return nil }
-        guard let v = directUSB.readInput(input: 0, bRequest: 0x33) else { return nil }
-        return -Double(v)
+        guard let v = directUSB.readInput(input: 0, bRequest: 0x33),
+              let db = GainDomain.outputGain(fromByte: v) else { return nil }
+        return db
     }
 
     /// The Main Out fader level to classify a HAL push against. ALWAYS the
@@ -620,7 +635,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// (headphone) target — the corruption this guard exists to prevent.
     /// Safe now that DirectUSBClient serializes every control transfer.
     private func currentSpeakerLevel() -> Double? {
-        speakerLevelFromDevice() ?? gain(for: .mainOut)
+        if let speaker = speakerLevelFromDevice() { return speaker }
+        guard let stored = gain(for: .mainOut), GainDomain.isValidDB(stored) else { return nil }
+        return stored
     }
 
     /// The DAC strips' firmware trim, pairs 0…2 — mono strips, so a pair
@@ -995,16 +1012,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // The control window's tree update owns the canonical input/monitor
         // state. AppDelegate reads that same store instead of maintaining a
         // second output model with different missing-property semantics.
-        QuartetControlController.shared.updateTree(tree)
-        let mainGain = gain(for: .mainOut)
-        let headphoneGain = gain(for: .headphones)
-        if let mainGain, let headphoneGain,
+        let liveGains = QuartetControlController.shared.updateTree(tree)
+        if let mainGain = liveGains.mainGain, let headphoneGain = liveGains.headphonesGain,
            GainDomain.isValidDB(mainGain), GainDomain.isValidDB(headphoneGain) {
             gainKnown = true
             syncMacSlider(force: true)
         } else {
-            gainKnown = false
-            QBLog.log("tree: missing or invalid output gains — state marked unknown")
+            // A partial/corrupt tree retains the last-known state. It does
+            // not wipe values or flip deviceUsable off by inventing unknown.
+            QBLog.log("tree: partial/invalid live output gains — retaining last-known state")
         }
         if let tb = GlueClient.findNode(in: tree, type: "Talkback"),
            let props = tb["props"] as? [String: Any],
@@ -1043,25 +1059,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             QuartetControlController.shared.handle(event)
             switch event.id {
             case PathIds.active.hwout0Gain where event.tag == 4:
-                self.setGain(.mainOut, event.value.readDouble())
-                self.syncMacSlider()
+                if let db = event.value.readDouble(), GainDomain.isValidDB(db) {
+                    self.setGain(.mainOut, db)
+                    self.syncMacSlider()
+                }
             case PathIds.active.hwout1Gain where event.tag == 4:
-                self.setGain(.headphones, event.value.readDouble())
-                self.syncMacSlider()
+                if let db = event.value.readDouble(), GainDomain.isValidDB(db) {
+                    self.setGain(.headphones, db)
+                    self.syncMacSlider()
+                }
             case PathIds.active.hwout0Mute where event.tag == 3:
-                self.setMuted(.mainOut, event.value.first == 1)
+                if let on = self.eventBool(event) { self.setMuted(.mainOut, on) }
             case PathIds.active.hwout1Mute where event.tag == 3:
-                self.setMuted(.headphones, event.value.first == 1)
+                if let on = self.eventBool(event) { self.setMuted(.headphones, on) }
             case PathIds.active.hwout0Dim where event.tag == 3:
-                self.speakerDim = event.value.first == 1
+                if let on = self.eventBool(event) { self.speakerDim = on }
             case let id where event.tag == 3 && PathIds.active.hwout0Sum == id:
-                self.speakerSum = event.value.first == 1
+                if let on = self.eventBool(event) { self.speakerSum = on }
             case let id where event.tag == 3 && PathIds.active.hwout1Dim == id:
-                self.headphoneDim = event.value.first == 1
+                if let on = self.eventBool(event) { self.headphoneDim = on }
             case let id where event.tag == 3 && PathIds.active.hwout1Sum == id:
-                self.headphoneSum = event.value.first == 1
+                if let on = self.eventBool(event) { self.headphoneSum = on }
             case PathIds.talkbackOn where event.tag == 3:
-                self.talkbackOn = event.value.first == 1
+                if let on = self.eventBool(event) { self.talkbackOn = on }
             default:
                 break
             }
@@ -1772,10 +1792,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             lastIconHeadphones = headphonesSelected
         }
         updateTalkbackDot()
-        let mainGain = gain(for: .mainOut) ?? 0
-        let hpGain = gain(for: .headphones) ?? 0
+        let mainGain = gain(for: .mainOut)
+        let hpGain = gain(for: .headphones)
         statusItem?.button?.toolTip =
-            "Main Out \(String(format: "%.1f", mainGain)) dB · HP \(String(format: "%.1f", hpGain)) dB · Talkback \(talkbackOn ? "on" : "off")"
+            "Main Out \(GainDomain.displayDB(mainGain)) · HP \(GainDomain.displayDB(hpGain)) · Talkback \(talkbackOn ? "on" : "off")"
 
     }
 
@@ -2200,36 +2220,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         control.onOutputFlag = { [weak self] reg, o, on in
-            guard let self, (0..<2).contains(o) else { return false }
-            let active = PathIds.active
-            let id: [UInt8]?
-            switch (reg, o) {
-            case (0x35, 0): id = active.hwout0Mute
-            case (0x35, 1): id = active.hwout1Mute
-            case (0x40, 0): id = active.hwout0Dim
-            case (0x40, 1): id = active.hwout1Dim
-            case (0x46, 0): id = active.hwout0Sum
-            case (0x46, 1): id = active.hwout1Sum
-            default: return false
-            }
-            switch self.writeTransport() {
-            case .glue:
-                guard let id, !id.isEmpty else {
-                    QBLog.log("transport: no Glue output id for register 0x\(String(reg, radix: 16))")
-                    return false
-                }
-                return self.glue.setBool(id: id, on)
-            case .direct:
-                let ok = self.directUSB.setOutputFlag(reg, output: UInt16(o), on: on)
-                if ok {
-                    self.noteMonitorFlag(reg: reg, output: o, on: on)
-                    QuartetControlController.shared.triggerDeviceSweep()
-                }
-                return ok
-            case .unavailable:
-                QBLog.log("transport: no transport for output flag write")
-                return false
-            }
+            // Both output-flag call sites share the same mapping and
+            // transport policy; keeping two copies would drift.
+            self?.writeMonitorFlag(reg: reg, output: o, on: on) ?? false
         }
         control.onInputGain = { [weak self] i, v, mode in
             guard let self, (0..<4).contains(i), mode.gainRegister != nil else { return false }
@@ -2280,6 +2273,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // side effect — the sync chain owns the open timing.)
             return self.quartetPresence.isConnected && self.directUSB.opened
                 && self.directUSB.healthy && self.gainKnown
+        }
+        control.isGlueTransport = { [weak self] in
+            guard let self else { return false }
+            // Learn consumes Glue SetPropertyEvent values only. A healthy
+            // direct-USB session must not enable a capture with no events.
+            return self.glue.state == .connected && self.quartetPresence.isConnected
         }
         control.isDevicePresent = { [weak self] in self?.quartetPresence.isConnected ?? false }
         control.isStateKnown = { [weak self] in self?.gainKnown ?? false }
@@ -2629,8 +2628,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 private extension Data {
-    func readDouble() -> Double {
-        guard count >= 8 else { return 0 }
+    /// A truncated double is unknown, never an invented 0 dB.
+    func readDouble() -> Double? {
+        guard count >= 8 else { return nil }
         var v: UInt64 = 0
         for i in stride(from: 7, through: 0, by: -1) {
             v = (v << 8) | UInt64(self[startIndex + i])

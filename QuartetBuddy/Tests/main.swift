@@ -108,6 +108,58 @@ do {
     expect(checksumResult.frames == [parserPayload],
            "checksum-bad frame was emitted or swallowed the valid successor")
 
+    // A valid record followed by trailing bytes is not an exact frame and
+    // must not reach the tree/property handlers.
+    let trailingPayload = joined([parserPayload, Data([0xAA])])
+    expect(GlueProtocol.decodeExact(trailingPayload) == nil,
+           "trailing bytes were accepted as an exact record")
+    let trailingResult = GlueFrameParser.parse(GlueProtocol.wrapJuce(trailingPayload))
+    expect(trailingResult.frames.isEmpty, "trailing-byte frame was emitted")
+
+    // A corrupt, plausible large JUCE length must be rejected as stream data
+    // arrives instead of repeatedly scanning the growing retained buffer.
+    var corruptLarge = Data()
+    corruptLarge.appendLE(GlueProtocol.juceMagic)
+    corruptLarge.appendLE(UInt32(1000))
+    corruptLarge.append(0xCC) // invalid VTS size mask
+    var corruptStream = corruptLarge
+    for _ in 0..<8 {
+        corruptStream.append(Data(repeating: 0xAA, count: 4096))
+        let result = GlueFrameParser.parse(corruptStream)
+        expect(result.frames.isEmpty, "corrupt large frame was emitted")
+        expect(result.remaining.count < 128,
+               "corrupt large length retained an unbounded buffer")
+        corruptStream = result.remaining
+    }
+
+    // A valid record header with a mismatched JUCE length is also rejected
+    // immediately, rather than waiting for the corrupt 1000-byte payload.
+    var mismatchedLarge = Data()
+    mismatchedLarge.appendLE(GlueProtocol.juceMagic)
+    mismatchedLarge.appendLE(UInt32(1000))
+    mismatchedLarge.append(parserPayload)
+    var mismatchStream = mismatchedLarge
+    for _ in 0..<4 {
+        mismatchStream.append(Data(repeating: 0xBB, count: 4096))
+        let result = GlueFrameParser.parse(mismatchStream)
+        expect(result.frames.isEmpty, "mismatched large frame was emitted")
+        expect(result.remaining.count < 128,
+               "mismatched large length retained an unbounded buffer")
+        mismatchStream = result.remaining
+    }
+
+    // A genuinely partial, valid large frame is still retained; the corrupt
+    // header fix must not discard legitimate streaming frames.
+    let largePayload = GlueProtocol.encode(VTSRecord(
+        type: VTSType.setProperty.rawValue, flag: false,
+        data: Data(repeating: 0x5A, count: 1000)))
+    let largeFrame = GlueProtocol.wrapJuce(largePayload)
+    let largePartial = Data(largeFrame.prefix(100))
+    let largePartialResult = GlueFrameParser.parse(largePartial)
+    expect(largePartialResult.frames.isEmpty, "valid large partial frame was emitted")
+    expect(largePartialResult.remaining == largePartial,
+           "valid large partial frame was discarded")
+
     // Direct-input mode/register mappings are pure and hardware-independent.
     expect(DirectUSBClient.gainRegister(forAppMode: 1) == 0x34, "Mic gain register")
     expect(DirectUSBClient.gainRegister(forAppMode: 4) == 0x3e, "Instrument gain register")
@@ -148,6 +200,55 @@ do {
     expect(unknown.micGain == nil && unknown.instGain == nil,
            "unknown mode invented a gain reading")
 
+    // Protocol booleans and output gains reject corrupt bytes without
+    // replacing the last-known value.
+    expect(DirectUSBClient.boolean(fromByte: 0) == false, "zero boolean byte rejected")
+    expect(DirectUSBClient.boolean(fromByte: 1) == true, "one boolean byte rejected")
+    expect(DirectUSBClient.boolean(fromByte: 2) == nil, "invalid boolean byte accepted")
+    expect(DirectUSBClient.boolean(fromByte: 255) == nil, "boolean sentinel accepted")
+    expect(GainDomain.outputGain(fromByte: 255) == nil, "output gain sentinel accepted")
+    expect(GainDomain.outputGain(fromByte: 64) == -64, "valid output gain endpoint rejected")
+    expect(GainDomain.outputGain(fromByte: 0) == 0, "known zero output gain became unknown")
+    var flagState = InputState()
+    flagState.phantom = true
+    expect(!flagState.applyDirectRead(0x15, 2) && flagState.phantom == true,
+           "invalid phantom byte changed state")
+    expect(!flagState.applyDirectRead(0x44, 255) && flagState.group == nil,
+           "invalid group byte invented a value")
+    var outputState = MonitorState(gain: -12, mute: false, dim: true, sum: false)
+    expect(!outputState.applyDirectRead(0x33, 255) && outputState.gain == -12,
+           "invalid output gain changed state")
+    expect(outputState.applyDirectRead(0x33, 64) && outputState.gain == -64,
+           "valid output gain readback rejected")
+    expect(!outputState.applyDirectRead(0x35, 2) && outputState.mute == false,
+           "invalid output mute byte changed state")
+    expect(outputState.applyDirectRead(0x35, 1) && outputState.mute == true,
+           "valid output mute readback rejected")
+
+    // DeviceState commits only real changes and batches a logical sweep into
+    // one notification, rather than notifying for every computed setter.
+    let state = DeviceState()
+    var notifications = 0
+    state.onChange = { notifications += 1 }
+    var changedInputs = state.inputs
+    changedInputs[0].name = "Analog In 1"
+    state.update(inputs: changedInputs)
+    expect(notifications == 1, "real input change did not notify exactly once")
+    state.update(inputs: changedInputs)
+    expect(notifications == 1, "unchanged input array notified")
+    state.update(monitors: state.monitors)
+    expect(notifications == 1, "unchanged monitor array notified")
+    state.update(gainKnown: true)
+    expect(notifications == 2, "real gainKnown change did not notify")
+    state.update(gainKnown: true)
+    expect(notifications == 2, "unchanged gainKnown notified")
+    var batchedInputs = state.inputs
+    var batchedMonitors = state.monitors
+    batchedInputs[0].phantom = true
+    batchedMonitors[0].mute = true
+    state.update(inputs: batchedInputs, monitors: batchedMonitors)
+    expect(notifications == 3, "batched state change did not notify exactly once")
+
     // Unknown toggle/group state is never coerced to OFF.
     expect(QuartetControlController.toggleAccessibilityValue(nil) == "unknown",
            "nil toggle accessibility value became off")
@@ -161,6 +262,33 @@ do {
            "known unlinked pair became unknown")
     expect(QuartetControlController.knownPairGroup(true, true) == true,
            "known linked pair became unknown")
+    expect(QuartetControlController.pairGroupWriteTarget(true, false) == true,
+           "disagreeing pair could not be reconciled to linked")
+    expect(QuartetControlController.pairGroupWriteTarget(false, true) == true,
+           "disagreeing pair could not be reconciled to linked")
+    expect(QuartetControlController.pairGroupWriteTarget(true, true) == false,
+           "consistent linked pair did not toggle off")
+    expect(QuartetControlController.pairGroupWriteTarget(nil, false) == nil,
+           "unknown pair invented a write target")
+
+    // Toggle tooltips are recomputed from their base, so old reasons clear.
+    expect(QuartetControlController.baseToggleToolTip(
+        "Mute\n— state unknown\n— device unavailable") == "Mute",
+           "transient toggle tooltip suffixes were not removable")
+    expect(QuartetControlController.toggleToolTip(
+        "Mute", value: nil, deviceAvailable: true) == "Mute\n— state unknown",
+           "unknown toggle tooltip was incorrect")
+    expect(QuartetControlController.toggleToolTip(
+        "Mute", value: false, deviceAvailable: true) == "Mute",
+           "known toggle retained an unknown suffix")
+    expect(QuartetControlController.toggleToolTip(
+        "Mute", value: false, deviceAvailable: false) == "Mute\n— device unavailable",
+           "unavailable toggle tooltip was incorrect")
+    expect(QuartetControlController.toggleToolTip(
+        "Link", value: nil, deviceAvailable: true,
+        unknownReason: "— inconsistent — click to link both") ==
+        "Link\n— inconsistent — click to link both",
+           "disagreeing-pair tooltip was incorrect")
 
     // Auto Gain records a requested gain only after a successful write.
     let writeSession = AutoGainEngine.Session(params: AutoGainEngine.StartParams(
@@ -175,17 +303,114 @@ do {
     expect(GlueClient.intProp(["props": props], "zero") == 0, "zero became unknown")
     expect(GlueClient.intProp(["props": props], "false") == 0, "false became unknown")
     expect(GlueClient.intProp(["props": props], "string") == 2, "numeric string parsing")
+    expect(GlueClient.boolIn(props, "false") == false, "false tree boolean became unknown")
+    expect(GlueClient.boolIn(props, "string") == nil, "invalid tree boolean became false")
+    expect(GlueClient.boolIn(props, "missing") == nil, "missing tree boolean became a value")
     expect(GlueClient.intProp(["props": props], "missing") == nil, "missing property became a value")
     expect(GlueClient.doubleProp(["props": props], "missing") == nil, "missing double became a value")
     expect(GainDomain.isValidDB(-64) && GainDomain.isValidDB(0), "valid fader endpoints rejected")
     expect(!GainDomain.isValidDB(.nan), "NaN fader accepted")
     expect(!GainDomain.isValidDB(-255), "driver sentinel accepted")
+    expect(GainDomain.displayDB(nil) == "—", "unknown gain displayed as zero")
+    expect(GainDomain.displayDB(-255) == "—", "invalid gain displayed as a number")
+    expect(GainDomain.displayDB(0) == "0.0 dB", "known zero gain was not displayed")
+    expect(GainDomain.isValidInputGain(0) && GainDomain.isValidInputGain(75),
+           "valid input gain endpoints rejected")
+    expect(!GainDomain.isValidInputGain(-1) && !GainDomain.isValidInputGain(76),
+           "invalid input gain accepted")
+
+    // Tree application merges only present, valid properties. A partial or
+    // corrupt tree must not erase last-known input/output state.
+    var initialInputs = (0..<4).map { _ in InputState() }
+    for i in 0..<4 {
+        initialInputs[i].name = "old \(i)"
+        initialInputs[i].refLevel = .mic
+        initialInputs[i].micGain = 10
+        initialInputs[i].instGain = 20
+        initialInputs[i].phantom = true
+        initialInputs[i].softLimit = false
+        initialInputs[i].polarity = true
+        initialInputs[i].group = false
+    }
+    let initialMonitors = [
+        MonitorState(gain: -10, mute: false, dim: true, sum: false),
+        MonitorState(gain: -20, mute: true, dim: false, sum: true)
+    ]
+    let partialTree: [String: Any] = [
+        "children": [
+            [
+                "type": "hwin0",
+                "props": ["name": "new name", "analogRefLevel": 4, "softLimit": 2],
+                "children": [
+                    [
+                        "type": "micSettings",
+                        "props": ["phantom": 2],
+                        "children": [
+                            ["type": "PreModelQuartet", "props": ["gain": -255.0]]
+                        ]
+                    ],
+                    [
+                        "type": "instSettings",
+                        "children": [
+                            ["type": "PreModelQuartet", "props": ["gain": 99.0]]
+                        ]
+                    ]
+                ]
+            ],
+            ["type": "hwout0", "props": ["gain": -255.0, "mute": 2, "dim": 0]]
+        ]
+    ]
+    let mergedPartial = QuartetControlController.mergedTreeStates(
+        partialTree, currentInputs: initialInputs, currentMonitors: initialMonitors)
+    expect(mergedPartial.inputs[0].name == "new name", "present tree name was not merged")
+    expect(mergedPartial.inputs[0].refLevel == .instrument, "valid tree mode was not merged")
+    expect(mergedPartial.inputs[0].softLimit == false, "invalid tree boolean erased state")
+    expect(mergedPartial.inputs[0].phantom == true, "invalid phantom byte erased state")
+    expect(mergedPartial.inputs[0].micGain == 10, "invalid input gain erased state")
+    expect(mergedPartial.inputs[0].instGain == 20, "out-of-range input gain erased state")
+    expect(mergedPartial.inputs[1] == initialInputs[1], "missing input node erased state")
+    expect(mergedPartial.monitors[0].gain == -10, "invalid output gain erased state")
+    expect(mergedPartial.monitors[0].mute == false, "invalid output flag erased state")
+    expect(mergedPartial.monitors[0].dim == false, "valid output flag was not merged")
+    expect(mergedPartial.monitors[1] == initialMonitors[1], "missing output node erased state")
+    expect(mergedPartial.mainGain == nil && mergedPartial.headphonesGain == nil,
+           "invalid/missing live gains were reported as present")
+
+    let livePartialTree: [String: Any] = [
+        "children": [["type": "hwout0", "props": ["gain": -30.0]]]
+    ]
+    let mergedLivePartial = QuartetControlController.mergedTreeStates(
+        livePartialTree, currentInputs: initialInputs, currentMonitors: initialMonitors)
+    expect(mergedLivePartial.monitors[0].gain == -30, "valid live output gain was not merged")
+    expect(mergedLivePartial.monitors[1].gain == -20, "partial tree erased headphone gain")
+    expect(mergedLivePartial.mainGain == -30 && mergedLivePartial.headphonesGain == nil,
+           "partial live-gain status was incorrect")
+    let fullLiveTree: [String: Any] = [
+        "children": [
+            ["type": "hwout0", "props": ["gain": -30.0]],
+            ["type": "hwout1", "props": ["gain": -40.0]]
+        ]
+    ]
+    let mergedFull = QuartetControlController.mergedTreeStates(
+        fullLiveTree, currentInputs: initialInputs, currentMonitors: initialMonitors)
+    expect(mergedFull.mainGain == -30 && mergedFull.headphonesGain == -40,
+           "complete live gains were not reported")
 
     // Published path-id vectors guard the descriptor-hash implementation.
     expect(PathIds.hash("/dev/quartet1528B15CEE547FA/hwout/hwout0/gain")
            == [0xc5, 0xa2, 0xbd, 0xb5], "device path-id vector")
     expect(PathIds.app("Apogee Talkback helper/Talkback/talkbackOn")
            == [0x8f, 0x0a, 0x6a, 0x00], "app path-id vector")
+
+    // Learn now writes the active in-memory table honestly; selecting another
+    // serial recomputes it instead of silently discarding the capture.
+    PathIds.select(serial: "quartet-test-learn")
+    let learnedID: [UInt8] = [1, 2, 3, 4]
+    PathIds.learn(id: learnedID, key: "hwout0Sum")
+    expect(PathIds.active.hwout0Sum == learnedID, "learn did not update the active table")
+    PathIds.select(serial: "quartet-test-other")
+    expect(PathIds.active.hwout0Sum != learnedID,
+           "a new serial did not recompute the learned table")
 
     print("Quartet Buddy focused tests: PASS")
 } catch {
