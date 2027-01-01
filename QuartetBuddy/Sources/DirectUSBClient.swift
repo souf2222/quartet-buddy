@@ -240,19 +240,26 @@ final class DirectUSBClient {
         }
     }
 
-    /// An input's preamp gain (bRequest 0x10, address = input + 2, the
-    /// clamp(dB+48) byte). The device applies it to the input preamp.
+    /// The active preamp register for an app input mode: Mic uses 0x34 and
+    /// Instrument uses 0x3e. Line modes do not have a preamp gain register.
+    static func gainRegister(forAppMode app: Int) -> UInt8? {
+        switch app { case 1: return 0x34; case 4: return 0x3e; default: return nil }
+    }
+
+    /// An input's preamp gain, using the register for the ACTIVE mode.
+    /// `appMode` defaults to Mic for compatibility with existing callers;
+    /// pass 4 for Instrument. The preamp range is 0…75 dB UP, so the byte is
+    /// |dB| (not the mixer's dB+48 encoding).
     @discardableResult
-    func setInputGain(input: UInt16, db: Double) -> Bool {
-        guard let dev = device else { return false }
+    func setInputGain(input: UInt16, db: Double, appMode: Int = 1) -> Bool {
+        guard let dev = device, db.isFinite,
+              let bRequest = Self.gainRegister(forAppMode: appMode) else { return false }
         var req = IOUSBDeviceRequest()
         req.bmRequestType = 0x40
-        req.bRequest = 0x34             // the per-INPUT gain (sibling of the output's 0x33)
+        req.bRequest = bRequest
         req.wValue = 0
         req.wIndex = input
         req.wLength = 1
-        // the preamp range is 0…75 dB UP, so the byte = |dB| (NOT the mixer's
-        // dB+48): live-verified 11/7 — in0 read 0x21 = 33 dB, in1 0x2b = 43 dB
         let clamped = Swift.max(0, Swift.min(75, Int(db.rounded())))
         let d = NSMutableData(bytes: [UInt8(clamped)], length: 1)
         do {

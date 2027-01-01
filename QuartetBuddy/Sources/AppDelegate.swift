@@ -1161,16 +1161,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if glue.state == .connected { syncSavedHardwareTrims() }
         if let hw0 = GlueClient.findNode(in: tree, type: "hwout0"),
            let hw1 = GlueClient.findNode(in: tree, type: "hwout1") {
-            gain[.mainOut] = GlueClient.doubleProp(hw0, "gain") ?? 0
-            gain[.headphones] = GlueClient.doubleProp(hw1, "gain") ?? 0
-            muted[.mainOut] = (GlueClient.intProp(hw0, "mute") ?? 0) == 1
-            speakerDim = (GlueClient.intProp(hw0, "dim") ?? 0) == 1
-            speakerSum = (GlueClient.intProp(hw0, "sum") ?? 0) == 1
-            muted[.headphones] = (GlueClient.intProp(hw1, "mute") ?? 0) == 1
-            headphoneDim = (GlueClient.intProp(hw1, "dim") ?? 0) == 1
-            headphoneSum = (GlueClient.intProp(hw1, "sum") ?? 0) == 1
-            gainKnown = true
-            syncMacSlider(force: true)
+            let mainGain = GlueClient.doubleProp(hw0, "gain")
+            let headphoneGain = GlueClient.doubleProp(hw1, "gain")
+            // A partial or corrupt tree must not turn missing values into
+            // 0 dB/false and then pin those guesses onto the hardware. Keep
+            // the last known values and only mark the state known when both
+            // live gains are present and range-valid.
+            if let mainGain, AppDelegate.isValidDB(mainGain) {
+                gain[.mainOut] = mainGain
+            }
+            if let headphoneGain, AppDelegate.isValidDB(headphoneGain) {
+                gain[.headphones] = headphoneGain
+            }
+            if let mainGain, let headphoneGain,
+               AppDelegate.isValidDB(mainGain), AppDelegate.isValidDB(headphoneGain) {
+                gainKnown = true
+                syncMacSlider(force: true)
+            } else {
+                QBLog.log("tree: missing or invalid output gains — retained last-known state")
+            }
+            if let value = GlueClient.intProp(hw0, "mute") { muted[.mainOut] = value == 1 }
+            if let value = GlueClient.intProp(hw0, "dim") { speakerDim = value == 1 }
+            if let value = GlueClient.intProp(hw0, "sum") { speakerSum = value == 1 }
+            if let value = GlueClient.intProp(hw1, "mute") { muted[.headphones] = value == 1 }
+            if let value = GlueClient.intProp(hw1, "dim") { headphoneDim = value == 1 }
+            if let value = GlueClient.intProp(hw1, "sum") { headphoneSum = value == 1 }
         }
         if let tb = GlueClient.findNode(in: tree, type: "Talkback"),
            let props = tb["props"] as? [String: Any],
@@ -2258,12 +2273,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
             if id == active.hwout1Gain { _ = self.writeGain(.headphones, value); return }
-            // the input preamp gains: mic + instrument = the same vendor command
+            // the input preamp gains use their ACTIVE mode's register
             for (input, ids) in active.hwinMicGain where ids == id {
-                _ = self.directUSB.setInputGain(input: UInt16(input), db: value); return
+                _ = self.directUSB.setInputGain(input: UInt16(input), db: value, appMode: 1); return
             }
             for (input, ids) in active.hwinInstGain where ids == id {
-                _ = self.directUSB.setInputGain(input: UInt16(input), db: value); return
+                _ = self.directUSB.setInputGain(input: UInt16(input), db: value, appMode: 4); return
             }
             // 11.7 sweep: the dim LEVEL doesn't exist on the wire (dim is a
             // bool at 0x40) — the old float writes were a misdecode; drop them
@@ -2300,7 +2315,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         control.onWriteInt = { [weak self] id, value in
             guard let self else { return }
-            // offline: the captured refLevel ids translate to the 0x36 writes
+            // offline: the captured refLevel ids translate to the 0x16 type writes
             if self.glue.state != .connected {
                 for (input, ids) in PathIds.active.hwinRefLevel where ids == id {
                     if let raw = DirectUSBClient.deviceByte(forAppMode: Int(value)) {
@@ -2377,24 +2392,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return ok
         }
-        control.onDirectInputGain = { [weak self] i, v in
-            guard self != nil else { return false }
-            if self!.glue.state == .connected, let id = PathIds.active.hwinMicGain[i] {
-                self!.glue.setDouble(id: id, v); return true
+        control.onDirectInputGain = { [weak self] i, v, mode in
+            guard let self, DirectUSBClient.gainRegister(forAppMode: mode) != nil else { return false }
+            if self.glue.state == .connected {
+                let id = mode == 4 ? PathIds.active.hwinInstGain[i] : PathIds.active.hwinMicGain[i]
+                if let id {
+                    self.glue.setDouble(id: id, v)
+                    return true
+                }
             }
-            let ok = self!.directUSB.setInputGain(input: UInt16(i), db: v)
-            if !ok { QBLog.log("directUSB: input gain write failed: \(self!.directUSB.lastError)") }
+            let ok = self.directUSB.setInputGain(input: UInt16(i), db: v, appMode: mode)
+            if !ok { QBLog.log("directUSB: input gain write failed: \(self.directUSB.lastError)") }
             return ok
         }
         control.onDirectInputType = { [weak self] i, v in
-            guard self != nil else { return false }
-            // Line modes (+4/−10): the device register is untouched (pending decode)
-            guard let raw = DirectUSBClient.deviceByte(forAppMode: Int(v)) else {
-                QBLog.log("transport: input \(i + 1) mode \(v) = Line — 0x36 not involved (pending)")
-                return true
+            guard let self, let raw = DirectUSBClient.deviceByte(forAppMode: Int(v)) else {
+                QBLog.log("transport: input \(i + 1) mode \(v) has no direct type mapping")
+                return false
             }
-            let ok = self!.directUSB.setInputType(input: UInt16(i), raw: raw)
-            QBLog.log("transport: directUSB input \(i + 1) mode \(v) → 0x36=\(raw) \(ok ? "ok" : "FAILED")")
+            let ok = self.directUSB.setInputType(input: UInt16(i), raw: raw)
+            QBLog.log("transport: directUSB input \(i + 1) mode \(v) → 0x16=\(raw) \(ok ? "ok" : "FAILED")")
             return ok
         }
         control.isGlueConnected = { [weak self] in

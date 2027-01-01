@@ -21,6 +21,13 @@ enum GlueProtocol {
 
     static let juceMagic: UInt32 = 0xF2B49E2C
     static let candidatePorts: [UInt16] = [53435, 61367, 4677, 24110, 36218, 18140, 6414]
+    static let maxFrameBytes = 64 * 1024 * 1024
+
+    /// A VTS payload needs at least byte0 + one size byte + key + checksum.
+    /// Larger lengths are not trustworthy input and must trigger resync.
+    static func isValidFrameLength(_ length: Int) -> Bool {
+        length >= 4 && length <= maxFrameBytes
+    }
 
     // MARK: checksum fold
 
@@ -297,21 +304,27 @@ final class JuceStreamReader {
 extension Data {
     /// Inflate a raw DEFLATE stream (Apple's Compression framework).
     func inflatedRaw() -> Data? {
-        var out = Data()
-        let result = withUnsafeBytes { (inPtr: UnsafeRawBufferPointer) -> Bool in
-            guard let src = inPtr.baseAddress, inPtr.count > 0 else { return false }
+        withUnsafeBytes { (inPtr: UnsafeRawBufferPointer) -> Data? in
+            guard let src = inPtr.baseAddress, inPtr.count > 0 else { return nil }
             var bufferSize = 1 << 18
             for _ in 0..<16 {  // grow if needed
                 let dst = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
                 defer { dst.deallocate() }
                 let written = compression_decode_buffer(dst, bufferSize, src, inPtr.count, nil, COMPRESSION_ZLIB)
-                if written == 0 { return out.isEmpty ? false : true }
-                out.append(dst, count: written)
-                if written < bufferSize { return true }
+                if written == 0 { return nil }
+                if written < bufferSize {
+                    // A short write means the complete stream fit in this
+                    // buffer. Return only this attempt's output.
+                    var out = Data()
+                    out.append(dst, count: written)
+                    return out
+                }
+                // A full buffer may be either an exact fit or a truncated
+                // stream. Retry from the ORIGINAL input with more space;
+                // never append partial output from an earlier attempt.
                 bufferSize *= 2
             }
-            return false
+            return nil
         }
-        return result ? out : nil
     }
 }

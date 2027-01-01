@@ -2903,11 +2903,12 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
     /// in direct mode these registers ARE the control, the same ones the
     /// sweep reads for the state display.
     var onDirectOutputFlag: ((UInt8, Int, Bool) -> Bool)?
-    /// 11.6 offline: write an input's preamp gain straight to the device
-    /// (bRequest 0x34, wIndex = the input, |dB| byte). Returns false on failure.
-    var onDirectInputGain: ((Int, Double) -> Bool)?
-    /// 11.6 offline: write an input's mode (the app enum 1/2/3/4) straight
-    /// to the device (bRequest 0x36, wIndex = the input).
+    /// Offline: write an input's ACTIVE-mode preamp gain straight to the
+    /// device (0x34 for Mic, 0x3e for Instrument; wIndex = the input).
+    /// The third argument is the app mode (1/4). Returns false on failure.
+    var onDirectInputGain: ((Int, Double, Int) -> Bool)?
+    /// Offline: write an input's mode (the app enum 1/2/3/4) straight
+    /// to the device (bRequest 0x16, wIndex = the input).
     var onDirectInputType: ((Int, Int32) -> Bool)?
     /// 11.7 CRASH FIX: ONE serial queue owns ALL device reads — the timer
     /// tick, the empty-state path and any other sweep land here and run
@@ -3058,6 +3059,9 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
                 let g = Double(v)
                 if inputs[i].micGain != g { inputs[i].micGain = g; anyChanged = true }
             case 0x16:
+                // Unknown bytes are not a Mic fallback: ignore them and
+                // keep the last known mode until a valid read arrives.
+                guard v <= 3 else { continue }
                 let rl = DirectUSBClient.appMode(forDeviceByte: v)
                 if inputs[i].refLevel != rl { inputs[i].refLevel = rl; anyChanged = true }
             case 0x15:
@@ -3312,8 +3316,8 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
             let st = inputs[i]
             let t = PathIds.active
             let lineMode = st.refLevel == 2 || st.refLevel == 3
-            // direct mode (glue offline): the vendor writes exist (0x34/0x36)
-            // — no captured path-id needed
+            // direct mode (glue offline): 0x34/0x3e gains and the 0x16
+            // type write exist — no captured path-id needed
             let directMode = connected && (isDirectMode?() ?? false)
             levelPopups[i].isEnabled = connected && !learning && autoRunning.isEmpty
                 && (directMode || t.hwinRefLevel[i] != nil)
@@ -3734,10 +3738,10 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
             if let node = findTyped(tree, "hwin\(i)") {
                 st.name = (node["props"] as? [String: Any])?["name"] as? String
                 st.refLevel = GlueClient.intProp(node, "analogRefLevel")
-                st.softLimit = (GlueClient.intProp(node, "softLimit") ?? 0) == 1
-                st.polarity = (GlueClient.intProp(node, "polarityInvert") ?? 0) == 1
+                st.softLimit = GlueClient.intProp(node, "softLimit").map { $0 == 1 }
+                st.polarity = GlueClient.intProp(node, "polarityInvert").map { $0 == 1 }
                 if let mic = findTyped(node, "micSettings") {
-                    st.phantom = (GlueClient.intProp(mic, "phantom") ?? 0) == 1
+                    st.phantom = GlueClient.intProp(mic, "phantom").map { $0 == 1 }
                     if let pre = findTyped(mic, "PreModelQuartet") {
                         st.micGain = GlueClient.doubleProp(pre, "gain")
                     }
@@ -3746,7 +3750,7 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
                    let pre = findTyped(inst, "PreModelQuartet") {
                     st.instGain = GlueClient.doubleProp(pre, "gain")
                 }
-                st.group = (GlueClient.intProp(node, "group") ?? 0) == 1
+                st.group = GlueClient.intProp(node, "group").map { $0 == 1 }
             }
             inputs[i] = st
         }
@@ -3754,9 +3758,9 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
             var st = MonitorState()
             if let node = findTyped(tree, "hwout\(o)") {
                 st.gain = GlueClient.doubleProp(node, "gain")
-                st.mute = (GlueClient.intProp(node, "mute") ?? 0) == 1
-                st.dim = (GlueClient.intProp(node, "dim") ?? 0) == 1
-                st.sum = (GlueClient.intProp(node, "sum") ?? 0) == 1
+                st.mute = GlueClient.intProp(node, "mute").map { $0 == 1 }
+                st.dim = GlueClient.intProp(node, "dim").map { $0 == 1 }
+                st.sum = GlueClient.intProp(node, "sum").map { $0 == 1 }
             }
             monitors[o] = st
         }
@@ -5795,14 +5799,24 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         let id1 = inputGroupIds[b1], id2 = inputGroupIds[b2]
         if isDirectMode?() == true {
             QBLog.log("control: link pair \(b1 + 1)+\(b2 + 1) → \(on ? "on" : "off") (directUSB 0x44)")
-            onDirectInputFlag?(0x44, b1, on)
-            onDirectInputFlag?(0x44, b2, on)
+            let firstOK = onDirectInputFlag?(0x44, b1, on) == true
+            let secondOK = onDirectInputFlag?(0x44, b2, on) == true
+            guard firstOK && secondOK else {
+                QBLog.log("control: link pair write failed; keeping the previous group state")
+                refresh()
+                return
+            }
             // mirror the gains too: the newly-ganged pair should agree —
-            // take the ACTIVE input's gain onto the partner
+            // take the ACTIVE input's gain onto the partner, but only when
+            // both inputs use the same gain transport.
             let srcGain = inputs[b1].refLevel == 4 ? inputs[b1].instGain : inputs[b1].micGain
-            if on, let g = srcGain {
-                _ = onDirectInputGain?(b2, g)
-                if inputs[b2].refLevel == 4 { inputs[b2].instGain = g } else { inputs[b2].micGain = g }
+            if on, let g = srcGain, let mode = inputs[b2].refLevel,
+               mode == inputs[b1].refLevel {
+                if onDirectInputGain?(b2, g, mode) == true {
+                    if mode == 4 { inputs[b2].instGain = g } else { inputs[b2].micGain = g }
+                } else {
+                    QBLog.log("control: ganged partner gain write failed for input \(b2 + 1)")
+                }
             }
         } else if !id1.isEmpty, !id2.isEmpty, isGlueConnected?() == true {
             QBLog.log("control: link pair \(b1 + 1)+\(b2 + 1) → \(on ? "on" : "off") (glue)")
@@ -5825,25 +5839,35 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
     /// route through this (its engine orchestrates individual channels).
     private func writeInputGain(_ i: Int, _ v: Double) {
         let t = PathIds.active
-        let rl = inputs[i].refLevel
+        guard let rl = inputs[i].refLevel,
+              DirectUSBClient.gainRegister(forAppMode: rl) != nil else { return }
         let activeId = rl == 4 ? t.hwinInstGain[i] : t.hwinMicGain[i]
-        if activeId == nil || activeId?.isEmpty == true {
-            // 11.6 offline: no captured id — write straight to the device
-            guard onDirectInputGain?(i, v) == true else { return }
-            if rl == 4 { inputs[i].instGain = v } else { inputs[i].micGain = v }
-            return
+        // Direct mode must use the result-returning callback even when a
+        // captured id exists. The empty-id fallback alone used to return
+        // before mirroring the partner, so ganged writes stopped working
+        // in standalone mode.
+        let direct = isDirectMode?() == true || activeId == nil || activeId?.isEmpty == true
+        if direct {
+            guard onDirectInputGain?(i, v, rl) == true else { return }
+        } else {
+            guard let id = activeId else { return }
+            onWriteDouble?(id, v)
         }
-        guard let id = activeId else { return }
-        onWriteDouble?(id, v)
         if rl == 4 { inputs[i].instGain = v } else { inputs[i].micGain = v }
+
         let p = (i % 2 == 0) ? i + 1 : i - 1
         guard p >= 0, p < 4, inputs[i].group == true, inputs[p].group == true,
               inputs[p].refLevel == rl else { return }
-        let partnerId = (rl == 4 ? t.hwinInstGain[p] : t.hwinMicGain[p])
-        if let pid = partnerId {
+        if direct {
+            guard onDirectInputGain?(p, v, rl) == true else {
+                QBLog.log("control: ganged partner write failed for input \(p + 1)")
+                return
+            }
+        } else {
+            guard let pid = rl == 4 ? t.hwinInstGain[p] : t.hwinMicGain[p] else { return }
             onWriteDouble?(pid, v)
-            if rl == 4 { inputs[p].instGain = v } else { inputs[p].micGain = v }
         }
+        if rl == 4 { inputs[p].instGain = v } else { inputs[p].micGain = v }
         QBLog.log("control: ganged write \(i % 2) pair input \(i + 1) & \(p + 1) \(v) dB")
     }
 
@@ -5911,7 +5935,7 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         // (the engine's gains never reached the hardware). The index-based
         // direct write (0x34/0x3e) always works.
         if isDirectMode?() == true {
-            if onDirectInputGain?(i, clamped) == true {
+            if onDirectInputGain?(i, clamped, rl ?? 1) == true {
                 if rl == 4 { inputs[i].instGain = clamped } else { inputs[i].micGain = clamped }
             }
             refresh()
@@ -6458,7 +6482,6 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
             defer { gainKnobs[i].endEditing() }
             guard let db = parseDB(field.stringValue) else { return refresh() }
             let v = min(max(db, 0), 75)
-            let t = PathIds.active
             if inputs[i].refLevel == nil || (inputs[i].refLevel ?? 1 == 0) {
                 // no live ref level yet — nothing sane to write
                 return refresh()

@@ -212,7 +212,14 @@ final class GlueClient: NSObject, StreamDelegate {
             }
             let lenRaw: UInt32 = inBuffer.readLE(at: inBuffer.index(base, offsetBy: 4))
             let len = Int(lenRaw)
-            guard len <= 64 * 1024 * 1024, inBuffer.count - consumed >= 8 + len else { break }
+            // A corrupt length must not pin the parser at this magic value
+            // forever. Skip one byte and resynchronize; a plausible but
+            // incomplete frame is retained until its remaining bytes arrive.
+            guard GlueProtocol.isValidFrameLength(len) else {
+                consumed += 1
+                continue
+            }
+            guard inBuffer.count - consumed >= 8 + len else { break }
             // skip the 8-byte JUCE header (magic + length) — the record starts after it
             let bodyStart = inBuffer.index(base, offsetBy: 8)
             let payload = inBuffer.subdata(
@@ -230,6 +237,13 @@ final class GlueClient: NSObject, StreamDelegate {
     private func handleFrame(_ payload: Data) {
         guard let (record, _) = GlueProtocol.decodeOne(payload) else {
             QBLog.log("glue: frame decode failed (\(payload.count) bytes)")
+            return
+        }
+        guard record.checksumOK else {
+            // A corrupted record must not reach the tree/property handlers:
+            // accepting it can turn a transport error into a bogus hardware
+            // state update (or a write to the wrong path).
+            QBLog.log("glue: checksum FAILED — frame dropped")
             return
         }
         if record.type == VTSType.meterData.rawValue {
