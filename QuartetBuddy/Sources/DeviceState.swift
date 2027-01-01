@@ -50,6 +50,96 @@ final class DeviceState {
     }
 }
 
+extension DeviceState {
+    /// Merge only properties actually present and valid in a tree node.
+    /// Missing nodes/properties and corrupt values retain last-known state.
+    static func mergedInputState(_ current: InputState, tree: [String: Any], index: Int) -> InputState {
+        var merged = current
+        guard let node = TreeDomain.findNode(in: tree, type: "hwin\(index)") else {
+            return merged
+        }
+        if let name = (node["props"] as? [String: Any])?["name"] as? String {
+            merged.name = name
+        }
+        if let raw = TreeDomain.intProp(node, "analogRefLevel"),
+           let mode = InputMode(rawValue: raw) {
+            merged.refLevel = mode
+        }
+        if let value = TreeDomain.boolProp(node, "softLimit") { merged.softLimit = value }
+        if let value = TreeDomain.boolProp(node, "polarityInvert") { merged.polarity = value }
+        if let value = TreeDomain.boolProp(node, "group") { merged.group = value }
+        if let mic = TreeDomain.findNode(in: node, type: "micSettings") {
+            if let value = TreeDomain.boolProp(mic, "phantom") { merged.phantom = value }
+            if let pre = TreeDomain.findNode(in: mic, type: "PreModelQuartet"),
+               let gain = TreeDomain.doubleProp(pre, "gain"),
+               GainDomain.isValidInputGain(gain) {
+                merged.micGain = gain
+            }
+        }
+        if let inst = TreeDomain.findNode(in: node, type: "instSettings"),
+           let pre = TreeDomain.findNode(in: inst, type: "PreModelQuartet"),
+           let gain = TreeDomain.doubleProp(pre, "gain"),
+           GainDomain.isValidInputGain(gain) {
+            merged.instGain = gain
+        }
+        return merged
+    }
+
+    /// Output tree values use the attenuating fader domain. Invalid gains and
+    /// non-0/1 flags are ignored rather than replacing known state.
+    static func mergedMonitorState(_ current: MonitorState, tree: [String: Any], output: Int) -> MonitorState {
+        var merged = current
+        guard (0..<2).contains(output),
+              let node = TreeDomain.findNode(in: tree, type: "hwout\(output)") else {
+            return merged
+        }
+        if let gain = TreeDomain.doubleProp(node, "gain"), GainDomain.isValidDB(gain) {
+            merged.gain = gain
+        }
+        if let value = TreeDomain.boolProp(node, "mute") { merged.mute = value }
+        if let value = TreeDomain.boolProp(node, "dim") { merged.dim = value }
+        if let value = TreeDomain.boolProp(node, "sum") { merged.sum = value }
+        return merged
+    }
+
+    /// Pure tree-application path shared by the state store, window wrapper,
+    /// and hardware-free regression tests. The returned gains describe this
+    /// tree only; nil means that live gain was missing/invalid, not that
+    /// last-known state was erased.
+    static func mergedTreeStates(_ tree: [String: Any],
+                                 currentInputs: [InputState],
+                                 currentMonitors: [MonitorState]) -> (
+        inputs: [InputState], monitors: [MonitorState],
+        mainGain: Double?, headphonesGain: Double?
+    ) {
+        var nextInputs = currentInputs
+        var nextMonitors = currentMonitors
+        for i in 0..<min(4, currentInputs.count) {
+            nextInputs[i] = mergedInputState(currentInputs[i], tree: tree, index: i)
+        }
+        var mainGain: Double?
+        var headphonesGain: Double?
+        for output in 0..<min(2, currentMonitors.count) {
+            nextMonitors[output] = mergedMonitorState(currentMonitors[output], tree: tree, output: output)
+            if let node = TreeDomain.findNode(in: tree, type: "hwout\(output)"),
+               let gain = TreeDomain.doubleProp(node, "gain"),
+               GainDomain.isValidDB(gain) {
+                if output == 0 { mainGain = gain } else { headphonesGain = gain }
+            }
+        }
+        return (nextInputs, nextMonitors, mainGain, headphonesGain)
+    }
+
+    /// Main-thread-confined canonical tree application. The composition root
+    /// can mutate the shared store without going through the UI singleton;
+    /// the control window's `updateTree` remains a thin UI wrapper.
+    func apply(tree: [String: Any]) -> (mainGain: Double?, headphonesGain: Double?) {
+        let merged = Self.mergedTreeStates(tree, currentInputs: inputs, currentMonitors: monitors)
+        update(inputs: merged.inputs, monitors: merged.monitors)
+        return (merged.mainGain, merged.headphonesGain)
+    }
+}
+
 struct InputState: Equatable {
     var name: String?
     var refLevel: InputMode?
@@ -92,22 +182,22 @@ struct InputState: Equatable {
             refLevel = mode
             return true
         case 0x15:
-            guard let newValue = DirectUSBClient.boolean(fromByte: value),
+            guard let newValue = ProtocolDomain.boolean(fromByte: value),
                   phantom != newValue else { return false }
             phantom = newValue
             return true
         case 0x11:
-            guard let newValue = DirectUSBClient.boolean(fromByte: value),
+            guard let newValue = ProtocolDomain.boolean(fromByte: value),
                   softLimit != newValue else { return false }
             softLimit = newValue
             return true
         case 0x13:
-            guard let newValue = DirectUSBClient.boolean(fromByte: value),
+            guard let newValue = ProtocolDomain.boolean(fromByte: value),
                   polarity != newValue else { return false }
             polarity = newValue
             return true
         case 0x44:
-            guard let newValue = DirectUSBClient.boolean(fromByte: value),
+            guard let newValue = ProtocolDomain.boolean(fromByte: value),
                   group != newValue else { return false }
             group = newValue
             return true
@@ -136,17 +226,17 @@ struct MonitorState: Equatable {
             gain = db
             return true
         case 0x35:
-            guard let newValue = DirectUSBClient.boolean(fromByte: value),
+            guard let newValue = ProtocolDomain.boolean(fromByte: value),
                   mute != newValue else { return false }
             mute = newValue
             return true
         case 0x40:
-            guard let newValue = DirectUSBClient.boolean(fromByte: value),
+            guard let newValue = ProtocolDomain.boolean(fromByte: value),
                   dim != newValue else { return false }
             dim = newValue
             return true
         case 0x46:
-            guard let newValue = DirectUSBClient.boolean(fromByte: value),
+            guard let newValue = ProtocolDomain.boolean(fromByte: value),
                   sum != newValue else { return false }
             sum = newValue
             return true

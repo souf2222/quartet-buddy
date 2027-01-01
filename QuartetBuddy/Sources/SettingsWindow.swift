@@ -162,16 +162,27 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
         selectPane(.shortcuts)
     }
 
+    /// Which visible surfaces a refresh may touch. The hardware mixer window
+    /// is independent of Settings: closing Settings must not starve its live
+    /// read-backs, while hidden Settings pages must not be rebuilt.
+    static func refreshTargets(settingsVisible: Bool, mixerVisible: Bool) -> (settings: Bool, mixers: Bool) {
+        (settingsVisible, settingsVisible || mixerVisible)
+    }
+
     func refresh() {
-        // A hidden settings window must not rebuild pages or perform
-        // synchronous USB mixer reads on the main thread.
-        guard window != nil, window?.isVisible == true else { return }
-        rebuildTalkback()
-        refreshTalkbackSource()
-        rebuildProcessing()
-        rebuildShortcuts()
-        refreshQuartet()
-        refreshMixers()
+        let targets = Self.refreshTargets(settingsVisible: window?.isVisible == true,
+                                          mixerVisible: mixerWindow?.isVisible == true)
+        guard targets.settings || targets.mixers else { return }
+        if targets.settings {
+            rebuildTalkback()
+            refreshTalkbackSource()
+            rebuildProcessing()
+            rebuildShortcuts()
+            refreshQuartet()
+        }
+        if targets.mixers {
+            refreshMixers()
+        }
     }
 
     // MARK: - build (the shared page shell)
@@ -1085,16 +1096,25 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
         touchscreenSyncing = true
         defer { touchscreenSyncing = false }
         for (key, check) in touchscreenChecks {
-            if let props, let value = GlueClient.boolIn(props, key) {
-                check.state = value ? .on : .off
-                check.isEnabled = true
+            let value: Bool?
+            if let props, let glued = GlueClient.boolIn(props, key) {
+                value = glued
             } else if let v = readFlagDirect?(key),
-                      let value = DirectUSBClient.boolean(fromByte: v) {
+                      let direct = ProtocolDomain.boolean(fromByte: v) {
                 // 11.7 offline: only protocol 0/1 bytes are valid flags.
+                value = direct
+            } else {
+                value = nil
+            }
+            // Unknown is not a stale ON/OFF: show mixed and expose "unknown"
+            // to accessibility before disabling the checkbox.
+            if let value {
                 check.state = value ? .on : .off
+                check.setAccessibilityValue(value ? "on" : "off")
                 check.isEnabled = true
             } else {
-                // Invalid/missing readings stay unknown, not a guessed OFF.
+                check.state = .mixed
+                check.setAccessibilityValue("unknown")
                 check.isEnabled = false
             }
         }

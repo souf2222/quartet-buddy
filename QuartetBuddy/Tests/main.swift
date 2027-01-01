@@ -82,6 +82,14 @@ do {
     ]))
     expect(completed.frames == [parserPayload, parserPayload],
            "partial frame did not resume into both valid frames")
+    let streamingParser = GlueFrameParser()
+    let streamingFirst = streamingParser.parseAvailable(partial)
+    expect(streamingFirst.frames.isEmpty && streamingFirst.remaining == partial,
+           "stateful parser discarded a valid partial frame")
+    let streamingCompleted = streamingParser.parseAvailable(
+        joined([streamingFirst.remaining, Data(parserFrame.dropFirst(split))]))
+    expect(streamingCompleted.frames == [parserPayload],
+           "stateful parser did not resume a valid partial frame")
 
     var invalidLength = Data()
     invalidLength.appendLE(GlueProtocol.juceMagic)
@@ -160,6 +168,41 @@ do {
     expect(largePartialResult.remaining == largePartial,
            "valid large partial frame was discarded")
 
+    // A valid partial frame with a successor beyond the old 64 KiB scan window
+    // must not pin the parser forever. Both one-shot and incremental callers
+    // must reach that successor without discarding the legitimate partial
+    // header or repeatedly scanning the same bytes.
+    let distantPayload = GlueProtocol.encode(VTSRecord(
+        type: VTSType.setProperty.rawValue, flag: false,
+        data: Data(repeating: 0x5A, count: 200_000)))
+    let distantFrame = GlueProtocol.wrapJuce(distantPayload)
+    let distantPartial = Data(distantFrame.prefix(100))
+    var distantStream = distantPartial
+    // More than the per-scan candidate cap, as well as more than 64 KiB of
+    // garbage, exercises both ways the old bounded search could stall.
+    for _ in 0..<40 {
+        distantStream.appendLE(GlueProtocol.juceMagic)
+        distantStream.appendLE(UInt32(0))
+    }
+    distantStream.append(Data(repeating: 0xAA, count: 70 * 1024))
+    distantStream.append(parserFrame)
+    let distantResult = GlueFrameParser.parse(distantStream)
+    expect(distantResult.frames == [parserPayload],
+           "distant valid successor was swallowed by a partial frame")
+    expect(distantResult.remaining.isEmpty,
+           "distant resynchronization left the consumed stream retained")
+
+    let splitAt = 40_000
+    let firstInput = Data(distantStream.prefix(splitAt))
+    let incrementalParser = GlueFrameParser()
+    let firstIncremental = incrementalParser.parseAvailable(firstInput)
+    expect(firstIncremental.frames.isEmpty,
+           "incremental partial frame was emitted prematurely")
+    let secondIncremental = incrementalParser.parseAvailable(
+        joined([firstIncremental.remaining, Data(distantStream.dropFirst(splitAt))]))
+    expect(secondIncremental.frames == [parserPayload],
+           "incremental resynchronization did not reach the distant successor")
+
     // Direct-input mode/register mappings are pure and hardware-independent.
     expect(DirectUSBClient.gainRegister(forAppMode: 1) == 0x34, "Mic gain register")
     expect(DirectUSBClient.gainRegister(forAppMode: 4) == 0x3e, "Instrument gain register")
@@ -202,13 +245,20 @@ do {
 
     // Protocol booleans and output gains reject corrupt bytes without
     // replacing the last-known value.
-    expect(DirectUSBClient.boolean(fromByte: 0) == false, "zero boolean byte rejected")
-    expect(DirectUSBClient.boolean(fromByte: 1) == true, "one boolean byte rejected")
-    expect(DirectUSBClient.boolean(fromByte: 2) == nil, "invalid boolean byte accepted")
-    expect(DirectUSBClient.boolean(fromByte: 255) == nil, "boolean sentinel accepted")
+    expect(ProtocolDomain.boolean(fromByte: 0) == false, "zero boolean byte rejected")
+    expect(ProtocolDomain.boolean(fromByte: 1) == true, "one boolean byte rejected")
+    expect(ProtocolDomain.boolean(fromByte: 2) == nil, "invalid boolean byte accepted")
+    expect(ProtocolDomain.boolean(fromByte: 255) == nil, "boolean sentinel accepted")
+    expect(GainDomain.outputGain(fromByte: 65) == nil, "out-of-range output gain byte accepted")
     expect(GainDomain.outputGain(fromByte: 255) == nil, "output gain sentinel accepted")
     expect(GainDomain.outputGain(fromByte: 64) == -64, "valid output gain endpoint rejected")
     expect(GainDomain.outputGain(fromByte: 0) == 0, "known zero output gain became unknown")
+    let boolEvent = GlueClient.SetPropertyEvent(id: [], tag: 3, value: Data([1]))
+    expect(boolEvent.boolValue == true, "valid Glue boolean event rejected")
+    expect(GlueClient.SetPropertyEvent(id: [], tag: 3, value: Data([2])).boolValue == nil,
+           "invalid Glue boolean event became false")
+    expect(GlueClient.SetPropertyEvent(id: [], tag: 3, value: Data([1, 0])).boolValue == nil,
+           "multi-byte Glue boolean event became known")
     var flagState = InputState()
     flagState.phantom = true
     expect(!flagState.applyDirectRead(0x15, 2) && flagState.phantom == true,
@@ -216,6 +266,8 @@ do {
     expect(!flagState.applyDirectRead(0x44, 255) && flagState.group == nil,
            "invalid group byte invented a value")
     var outputState = MonitorState(gain: -12, mute: false, dim: true, sum: false)
+    expect(!outputState.applyDirectRead(0x33, 65) && outputState.gain == -12,
+           "out-of-range output gain changed state")
     expect(!outputState.applyDirectRead(0x33, 255) && outputState.gain == -12,
            "invalid output gain changed state")
     expect(outputState.applyDirectRead(0x33, 64) && outputState.gain == -64,
@@ -248,6 +300,18 @@ do {
     batchedMonitors[0].mute = true
     state.update(inputs: batchedInputs, monitors: batchedMonitors)
     expect(notifications == 3, "batched state change did not notify exactly once")
+
+    // Settings and its independent mixer window have separate refresh
+    // eligibility: closing Settings must not starve the open mixer window.
+    let mixerOnly = SettingsWindowController.refreshTargets(settingsVisible: false, mixerVisible: true)
+    expect(!mixerOnly.settings && mixerOnly.mixers,
+           "open mixer window was starved when Settings was hidden")
+    let neitherVisible = SettingsWindowController.refreshTargets(settingsVisible: false, mixerVisible: false)
+    expect(!neitherVisible.settings && !neitherVisible.mixers,
+           "hidden surfaces were refreshed")
+    let settingsVisible = SettingsWindowController.refreshTargets(settingsVisible: true, mixerVisible: false)
+    expect(settingsVisible.settings && settingsVisible.mixers,
+           "visible Settings refresh behavior changed")
 
     // Unknown toggle/group state is never coerced to OFF.
     expect(QuartetControlController.toggleAccessibilityValue(nil) == "unknown",
@@ -299,11 +363,24 @@ do {
            "successful Auto Gain write was not recorded")
 
     // Missing properties stay unknown; real zero/false values do not.
-    let props: [String: Any] = ["zero": 0, "false": false, "string": "2"]
+    let props: [String: Any] = [
+        "zero": 0, "false": false, "string": "2", "oneString": "1",
+        "fractionalString": "1.5", "oneDouble": 1.0, "zeroDouble": 0.0,
+        "fractional": 1.5, "int32One": Int32(1), "int64Zero": Int64(0)
+    ]
     expect(GlueClient.intProp(["props": props], "zero") == 0, "zero became unknown")
     expect(GlueClient.intProp(["props": props], "false") == 0, "false became unknown")
     expect(GlueClient.intProp(["props": props], "string") == 2, "numeric string parsing")
     expect(GlueClient.boolIn(props, "false") == false, "false tree boolean became unknown")
+    expect(GlueClient.boolIn(props, "oneString") == true, "numeric string boolean rejected")
+    expect(GlueClient.boolIn(props, "fractionalString") == nil,
+           "fractional numeric string became a boolean")
+    expect(GlueClient.boolIn(props, "oneDouble") == true, "exact double one rejected")
+    expect(GlueClient.boolIn(props, "zeroDouble") == false, "exact double zero rejected")
+    expect(GlueClient.boolIn(props, "int32One") == true, "Int32 boolean one rejected")
+    expect(GlueClient.boolIn(props, "int64Zero") == false, "Int64 boolean zero rejected")
+    expect(GlueClient.boolIn(props, "fractional") == nil,
+           "fractional tree boolean was truncated to true")
     expect(GlueClient.boolIn(props, "string") == nil, "invalid tree boolean became false")
     expect(GlueClient.boolIn(props, "missing") == nil, "missing tree boolean became a value")
     expect(GlueClient.intProp(["props": props], "missing") == nil, "missing property became a value")
@@ -360,7 +437,7 @@ do {
             ["type": "hwout0", "props": ["gain": -255.0, "mute": 2, "dim": 0]]
         ]
     ]
-    let mergedPartial = QuartetControlController.mergedTreeStates(
+    let mergedPartial = DeviceState.mergedTreeStates(
         partialTree, currentInputs: initialInputs, currentMonitors: initialMonitors)
     expect(mergedPartial.inputs[0].name == "new name", "present tree name was not merged")
     expect(mergedPartial.inputs[0].refLevel == .instrument, "valid tree mode was not merged")
@@ -379,7 +456,7 @@ do {
     let livePartialTree: [String: Any] = [
         "children": [["type": "hwout0", "props": ["gain": -30.0]]]
     ]
-    let mergedLivePartial = QuartetControlController.mergedTreeStates(
+    let mergedLivePartial = DeviceState.mergedTreeStates(
         livePartialTree, currentInputs: initialInputs, currentMonitors: initialMonitors)
     expect(mergedLivePartial.monitors[0].gain == -30, "valid live output gain was not merged")
     expect(mergedLivePartial.monitors[1].gain == -20, "partial tree erased headphone gain")
@@ -391,10 +468,31 @@ do {
             ["type": "hwout1", "props": ["gain": -40.0]]
         ]
     ]
-    let mergedFull = QuartetControlController.mergedTreeStates(
+    let mergedFull = DeviceState.mergedTreeStates(
         fullLiveTree, currentInputs: initialInputs, currentMonitors: initialMonitors)
     expect(mergedFull.mainGain == -30 && mergedFull.headphonesGain == -40,
            "complete live gains were not reported")
+    let appliedState = DeviceState()
+    let appliedGains = appliedState.apply(tree: fullLiveTree)
+    expect(appliedState.monitors[0].gain == -30 && appliedState.monitors[1].gain == -40,
+           "DeviceState.apply did not commit the merged tree")
+    expect(appliedGains.mainGain == -30 && appliedGains.headphonesGain == -40,
+           "DeviceState.apply returned incorrect live gains")
+
+    // Sample-rate writes use Glue only when that transport is connected.
+    // A retained serial after Glue disconnects must select CoreAudio, not a
+    // Glue callback with no direct-USB samplerate mapping.
+    let retainedSerial = "quartet-test-sample-rate"
+    let expectedRateID = PathIds.hash("/dev/\(retainedSerial)/samplerate")
+    expect(QuartetControlController.sampleRateGlueID(glueTransport: true,
+                                                       activeSerial: retainedSerial) == expectedRateID,
+           "connected Glue sample-rate id was not computed")
+    expect(QuartetControlController.sampleRateGlueID(glueTransport: false,
+                                                       activeSerial: retainedSerial) == nil,
+           "Glue disconnect with retained serial selected a Glue write")
+    expect(QuartetControlController.sampleRateGlueID(glueTransport: true,
+                                                       activeSerial: nil) == nil,
+           "missing serial invented a Glue sample-rate id")
 
     // Published path-id vectors guard the descriptor-hash implementation.
     expect(PathIds.hash("/dev/quartet1528B15CEE547FA/hwout/hwout0/gain")

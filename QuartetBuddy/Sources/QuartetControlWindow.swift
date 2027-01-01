@@ -2874,7 +2874,7 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
 
     var onWriteDouble: (([UInt8], Double) -> Bool)?
     var onRequestTree: (() -> Void)?
-    var isGlueConnected: (() -> Bool)?
+    var isDeviceUsable: (() -> Bool)?
     /// True only for the Glue transport, whose SetPropertyEvent stream Learn
     /// consumes. Direct USB has no such event stream and cannot start Learn.
     var isGlueTransport: (() -> Bool)?
@@ -2894,9 +2894,9 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
     /// read sweep should run. Write transport selection is owned by the
     /// result-returning callbacks below, never recomputed here.
     var usesDirectTransport: (() -> Bool)?
-    /// Write an input flag through AppDelegate's selected transport. The
-    /// callback returns false when no honest transport/write applies.
-    var onInputPhantom: ((Int, Bool) -> Bool)?
+    /// Write any input flag (including phantom register 0x15) through
+    /// AppDelegate's selected transport. The callback returns false when no
+    /// honest transport/write applies.
     var onInputFlag: ((UInt8, Int, Bool) -> Bool)?
     /// Output flag write through the same transport owner (mute/dim/sum).
     var onOutputFlag: ((UInt8, Int, Bool) -> Bool)?
@@ -2940,9 +2940,10 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
 
     /// 11.7: one async read sweep — the INPUT registers (0x34 gain, 0x16
     /// type, 0x15 48V, 0x11 SL, 0x13 Ø ×4 inputs) AND the OUTPUT registers
-    /// (0x33 gain, 0x35 mute, 0x40 dim, 0x46 sum ×2 monitors). The reads run
-    /// CONCURRENTLY (~0.3 s total instead of ~2 s sequential) so hardware
-    /// changes track nearly live.
+    /// (0x33 gain, 0x35 mute, 0x40 dim, 0x46 sum ×2 monitors). Every transfer
+    /// is serialized on `deviceReadQueue` (one at a time, typically ~10 ms
+    /// each): the hot set takes about 0.3 s, while the adaptive idle/burst
+    /// cadence is 0.5 s / 0.1 s. There is no concurrent USB sweep.
     /// The adaptive poll's clock: the burst window + the last sweep time.
     /// Idle = one sweep per 0.5 s; a detected change = 0.1 s bursts for
     /// 1.5 s (tracking fingers), then the decay back.
@@ -2952,6 +2953,12 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
     /// 11.7: the HID reports push — the device says something changed,
     /// the sweep fires instantly (the force = the gate skipped).
     func triggerDeviceSweep() {
+        // HID callbacks can arrive off main. Marshal before taking the main-
+        // confined state/transport snapshots used by the sweep.
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.triggerDeviceSweep() }
+            return
+        }
         readInputsFromDevice(force: true)
     }
 
@@ -2959,7 +2966,12 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
     private var sweepTick = 0
 
     private func readInputsFromDevice(force: Bool = false) {
-        guard readInputDirect != nil, usesDirectTransport?() == true else { return }
+        // Snapshot the callback and transport eligibility on main before any
+        // background work. The background closure must not re-read GlueClient
+        // or DirectUSBClient session state (both are main-thread owned).
+        guard let read = readInputDirect else { return }
+        let directEligible = usesDirectTransport?() == true
+        guard directEligible else { return }
         // Nov 26 v5 THE ZERO-ADOPTION GUARD: during the power-on boot
         // window the device answers every register with 0x00 — a sweep
         // here would overwrite the UI's real values with zeros (the
@@ -2971,9 +2983,8 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         // DeviceState is main-confined. Snapshot the modes before entering
         // the utility queue; never read the shared array off main.
         let refLevels = inputs.map { $0.refLevel }
-        let read = readInputDirect
         deviceReadQueue.async { [weak self] in
-            guard let self else { return }
+            guard let self, directEligible else { return }
             // 11.7 SPLIT SWEEP: the HOT registers (the gains — the encoder's
             // usual target) on every sweep = 6 reads ≈ 60 ms; the COLD (the
             // types, 48V, SL, Ø, mutes, dims) every 8th sweep or on force.
@@ -3004,7 +3015,7 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
             // nested global queue could overlap with another sweep.
             var values = [(Int, UInt8, UInt8)]()
             for (idx, bReq) in reads {
-                if let v = read?(idx, bReq) {
+                if let v = read(idx, bReq) {
                     values.append((idx, bReq, v))
                 }
             }
@@ -3270,7 +3281,7 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         // keep the title-bar dropdown on the ACTUAL live hardware rate
         // (rebuilds only when the advertised list changes)
         refreshSampleRatePopup()
-        let connected = isGlueConnected?() ?? false
+        let connected = isDeviceUsable?() ?? false
         // 11.6: when the tree never arrived (the daemon gone, no snapshot),
         // the input state comes from the device's read-backs
         let inputsUnknown = inputs.allSatisfy { $0.micGain == nil && $0.refLevel == nil }
@@ -3702,7 +3713,7 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         let usb: String
         if isDevicePresent?() != true {
             usb = "not on the bus"
-        } else if isGlueConnected?() == true {
+        } else if isDeviceUsable?() == true {
             usb = "connected — control answering"
         } else {
             usb = "on the bus, control not answering (booting or wedged)"
@@ -3748,89 +3759,40 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
     }
     private var feedbackPopover: NSPopover?
 
-    /// Merge only properties actually present and valid in a tree node.
-    /// Missing nodes/properties and corrupt values retain last-known state.
+    // Compatibility wrappers for callers of the old controller helpers. The
+    // canonical merge rules live in DeviceState, not in this UI controller.
     static func mergedInputState(_ current: InputState, tree: [String: Any], index: Int) -> InputState {
-        var merged = current
-        guard let node = GlueClient.findNode(in: tree, type: "hwin\(index)") else {
-            return merged
-        }
-        if let name = (node["props"] as? [String: Any])?["name"] as? String {
-            merged.name = name
-        }
-        if let raw = GlueClient.intProp(node, "analogRefLevel"),
-           let mode = InputMode(rawValue: raw) {
-            merged.refLevel = mode
-        }
-        if let value = GlueClient.boolProp(node, "softLimit") { merged.softLimit = value }
-        if let value = GlueClient.boolProp(node, "polarityInvert") { merged.polarity = value }
-        if let value = GlueClient.boolProp(node, "group") { merged.group = value }
-        if let mic = GlueClient.findNode(in: node, type: "micSettings") {
-            if let value = GlueClient.boolProp(mic, "phantom") { merged.phantom = value }
-            if let pre = GlueClient.findNode(in: mic, type: "PreModelQuartet"),
-               let gain = GlueClient.doubleProp(pre, "gain"),
-               GainDomain.isValidInputGain(gain) {
-                merged.micGain = gain
-            }
-        }
-        if let inst = GlueClient.findNode(in: node, type: "instSettings"),
-           let pre = GlueClient.findNode(in: inst, type: "PreModelQuartet"),
-           let gain = GlueClient.doubleProp(pre, "gain"),
-           GainDomain.isValidInputGain(gain) {
-            merged.instGain = gain
-        }
-        return merged
+        DeviceState.mergedInputState(current, tree: tree, index: index)
     }
 
-    /// Output tree values use the attenuating fader domain. Invalid gains and
-    /// non-0/1 flags are ignored rather than replacing known state.
     static func mergedMonitorState(_ current: MonitorState, tree: [String: Any], output: Int) -> MonitorState {
-        var merged = current
-        guard (0..<2).contains(output),
-              let node = GlueClient.findNode(in: tree, type: "hwout\(output)") else {
-            return merged
-        }
-        if let gain = GlueClient.doubleProp(node, "gain"), GainDomain.isValidDB(gain) {
-            merged.gain = gain
-        }
-        if let value = GlueClient.boolProp(node, "mute") { merged.mute = value }
-        if let value = GlueClient.boolProp(node, "dim") { merged.dim = value }
-        if let value = GlueClient.boolProp(node, "sum") { merged.sum = value }
-        return merged
+        DeviceState.mergedMonitorState(current, tree: tree, output: output)
     }
 
-    /// Pure tree-application path used by both the window and hardware-free
-    /// regression tests. The returned gains describe this tree only; nil means
-    /// that live gain was missing/invalid, not that last-known state was erased.
     static func mergedTreeStates(_ tree: [String: Any],
                                  currentInputs: [InputState],
                                  currentMonitors: [MonitorState]) -> (
         inputs: [InputState], monitors: [MonitorState],
         mainGain: Double?, headphonesGain: Double?
     ) {
-        var nextInputs = currentInputs
-        var nextMonitors = currentMonitors
-        for i in 0..<min(4, currentInputs.count) {
-            nextInputs[i] = mergedInputState(currentInputs[i], tree: tree, index: i)
-        }
-        var mainGain: Double?
-        var headphonesGain: Double?
-        for o in 0..<min(2, currentMonitors.count) {
-            nextMonitors[o] = mergedMonitorState(currentMonitors[o], tree: tree, output: o)
-            if let node = GlueClient.findNode(in: tree, type: "hwout\(o)"),
-               let gain = GlueClient.doubleProp(node, "gain"),
-               GainDomain.isValidDB(gain) {
-                if o == 0 { mainGain = gain } else { headphonesGain = gain }
-            }
-        }
-        return (nextInputs, nextMonitors, mainGain, headphonesGain)
+        DeviceState.mergedTreeStates(tree, currentInputs: currentInputs, currentMonitors: currentMonitors)
     }
 
-    /// Full-state sync from the glue tree (AppDelegate.onTree → here).
+    /// Full-state sync from the glue tree. This is deliberately a thin wrapper:
+    /// DeviceState owns the merge/commit, while this method owns window metadata.
     /// Returns the gains present and valid in THIS tree so AppDelegate can
     /// retain gainKnown on partial trees instead of marking them unknown.
     @discardableResult
     func updateTree(_ tree: [String: Any]) -> (mainGain: Double?, headphonesGain: Double?) {
+        let gains = DeviceState.shared.apply(tree: tree)
+        updateTreeMetadata(tree)
+        return gains
+    }
+
+    /// Update only the window's tree-derived metadata. AppDelegate can apply
+    /// the canonical state through DeviceState directly and call this method
+    /// for the UI, avoiding an AppDelegate → UI state-mutation dependency.
+    func updateTreeMetadata(_ tree: [String: Any]) {
         interfaceName = Self.interfaceName(from: tree)
         subtitleField?.stringValue = interfaceName
         // the unit's identity at the footer's bottom right — QUIET:
@@ -3841,8 +3803,6 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
             serialField?.isHidden = false
             serialField?.toolTip = "Apogee Quartet · \(serial)"
         }
-        let merged = Self.mergedTreeStates(tree, currentInputs: inputs, currentMonitors: monitors)
-        DeviceState.shared.update(inputs: merged.inputs, monitors: merged.monitors)
         // input ganging ids (hwinN.group) — for echo matching + writes
         if let serial = Self.serial(from: tree) {
             for i in 0..<4 { inputGroupIds[i] = PathIds.hash("/dev/\(serial)/hwin/hwin\(i)/group") }
@@ -3850,7 +3810,6 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
             for i in 0..<4 { inputGroupIds[i] = [] }
         }
         refresh()
-        return (merged.mainGain, merged.headphonesGain)
     }
 
     /// Live setProperty events: update whichever control the id belongs to.
@@ -3860,14 +3819,9 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         if AutoGainEngine.shared.isRunning {
             AutoGainEngine.shared.noteGlueEvent(id: event.id, tag: event.tag, value: event.value)
         }
-        // A boolean event is exactly one 0/1 byte. Invalid or truncated
-        // payloads are unknown and must not overwrite last-known state.
-        let boolValue: Bool?
-        if event.value.count == 1, let byte = event.value.first {
-            boolValue = DirectUSBClient.boolean(fromByte: byte)
-        } else {
-            boolValue = nil
-        }
+        // The event owns the single protocol boolean decoder; invalid or
+        // truncated payloads remain unknown and cannot erase last-known state.
+        let boolValue = event.boolValue
         // ganging echoes (hwin<i>.group) — anyone can toggle a link
         if event.tag == 3, !inputGroupIds.isEmpty,
            let idx = inputGroupIds.firstIndex(of: event.id), let value = boolValue {
@@ -4319,7 +4273,7 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         // A tree that belongs to a device that has gone away is STALE:
         // it may still carry the last rate, but it is not the active
         // one. Core Audio is the authority while the device is there.
-        let live = deviceRate ?? ((isGlueConnected?() ?? false) ? treeRate : nil)
+        let live = deviceRate ?? ((isDeviceUsable?() ?? false) ? treeRate : nil)
 
         guard let live else {
             // UNKNOWN: no device, no rate. Say so — never pass a default
@@ -4337,6 +4291,14 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         selector.update(rates: rates, current: live)
     }
 
+    /// The Glue sample-rate id is available only while the Glue transport is
+    /// actually connected. A retained serial after Glue disconnects is not
+    /// evidence of a usable Glue session; nil selects the CoreAudio fallback.
+    static func sampleRateGlueID(glueTransport: Bool, activeSerial: String?) -> [UInt8]? {
+        guard glueTransport, let serial = activeSerial, !serial.isEmpty else { return nil }
+        return PathIds.hash("/dev/\(serial)/samplerate")
+    }
+
     /// A rate was picked in the readout's menu — write it to the device.
     private func requestSampleRate(_ requested: Double) {
         QBLog.log("control: sampleRateChanged fired")
@@ -4348,8 +4310,8 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         // the device node's `samplerate` (path-id = java31 hash, var-tag 4
         // double; live-verified Oct 21 2026, see docs/protocol-notes.md).
         // Fallback when Glue is offline: the plain CoreAudio property write.
-        if isGlueConnected?() == true, let serial = PathIds.activeSerial {
-            let id = PathIds.hash("/dev/\(serial)/samplerate")
+        if let id = Self.sampleRateGlueID(glueTransport: isGlueTransport?() == true,
+                                          activeSerial: PathIds.activeSerial) {
             let ok = onWriteDouble?(id, requested) == true
             if ok {
                 QBLog.log("control: setProperty samplerate \(Int(requested)) Hz via glue (id \(id.map { String(format: "%02x", $0) }.joined()))")
@@ -6039,7 +6001,7 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
     }
 
     private func startAutoGain(for indices: [Int]) {
-        guard (isGlueConnected?() ?? false) else { return }
+        guard (isDeviceUsable?() ?? false) else { return }
         // the ADAT metering tap yields the device's one IOProc first
         AdatGainEngine.shared.pauseForAutoGain()
         var params: [AutoGainEngine.StartParams] = []
@@ -6141,7 +6103,7 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         // costs orders of magnitude more.
         if autoGainStatus == line, autoGainDetail == detail,
            autoGainKind == kind, seconds == nil,
-           let connected = isGlueConnected?() {
+           let connected = isDeviceUsable?() {
             autoGainRemaining = remaining
             updateFeedback(connected: connected, insertLive: InsertServer.shared.running)
             return
@@ -6267,12 +6229,8 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         guard let known = current, let reg = register else { return refresh() }
         let on = !known
         // AppDelegate selects Glue or direct USB and returns the write result.
-        let ok: Bool
-        if tag - i == 300 {
-            ok = onInputPhantom?(i, on) == true
-        } else {
-            ok = onInputFlag?(reg, i, on) == true
-        }
+        // Phantom is just register 0x15, so every input flag shares this path.
+        let ok = onInputFlag?(reg, i, on) == true
         guard ok else {
             reportWriteFailure()
             return refresh()
@@ -6652,7 +6610,7 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         pollTimer?.invalidate()
         pollTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             guard let self, self.window?.isVisible == true,
-                  self.isGlueConnected?() == true else { return }
+                  self.isDeviceUsable?() == true else { return }
             self.onRequestTree?()
         }
     }

@@ -526,7 +526,7 @@ The wiring (AppDelegate):
 * `writeGain/writeMute(target, …)` = the transport selection: the glue tree
   when connected, the direct vendor requests (0x33 gain / 0x35 mute,
   wIndex = the channel) when the daemon is gone,
-* `isGlueConnected` → the glue connected **OR** the direct session openable
+* `isDeviceUsable` → the glue connected **OR** the direct session openable
   (the control window stays live offline),
 * `onWriteDouble/onWriteBool` → the path-id → vendor-command translation for
   the known properties (the hwout gains/mutes + the identify),

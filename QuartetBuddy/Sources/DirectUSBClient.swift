@@ -246,14 +246,10 @@ final class DirectUSBClient {
         InputMode(rawValue: app)?.gainRegister
     }
 
-    /// Protocol boolean registers contain exactly 0 or 1. Other bytes are
-    /// corrupt/unknown and must not be coerced to true by `value != 0`.
+    /// Compatibility wrapper for the canonical protocol-domain decoder.
+    /// New code should use `ProtocolDomain.boolean(fromByte:)` directly.
     static func boolean(fromByte byte: UInt8) -> Bool? {
-        switch byte {
-        case 0: return false
-        case 1: return true
-        default: return nil
-        }
+        ProtocolDomain.boolean(fromByte: byte)
     }
 
     /// Clamp before converting to Int: finite but enormous values must not
@@ -413,27 +409,12 @@ final class DirectUSBClient {
         }
     }
 
-    /// +48V phantom power per input (bRequest 0x15, wIndex = the input) —
-    /// VERIFIED 11/7: the user's touchscreen 48V toggle flipped in0's 0x15
-    /// from 0x00 to 0x01 (the only register that moved).
+    /// +48V phantom power per input. Compatibility wrapper for the single
+    /// input-flag write path (register 0x15); new callers should use
+    /// `setInputFlag(0x15, input:…, on:…)` directly.
     @discardableResult
     func setPhantom(input: UInt16, on: Bool) -> Bool {
-        guard let dev = device else { return false }
-        var req = IOUSBDeviceRequest()
-        req.bmRequestType = 0x40
-        req.bRequest = 0x15
-        req.wValue = 0
-        req.wIndex = input
-        req.wLength = 1
-        let d = NSMutableData(bytes: [on ? UInt8(1) : UInt8(0)], length: 1)
-        do {
-            try sendSync(dev, req, data: d, timeout: 0.5)
-            return true
-        } catch {
-            lastError = "phantom: \(error.localizedDescription)"
-            QBLog.log("directUSB: \(lastError)")
-            return false
-        }
+        setInputFlag(0x15, input: input, on: on)
     }
 
     /// An input's TYPE — bRequest 0x16, wIndex = the input, 1 byte.

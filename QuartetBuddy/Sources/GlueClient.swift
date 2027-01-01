@@ -13,6 +13,13 @@ final class GlueClient: NSObject, StreamDelegate {
         var id: [UInt8]
         var tag: UInt8
         var value: Data
+
+        /// The single protocol definition of a Glue boolean event. Both the
+        /// composition root and the control window consume this value so
+        /// invalid payloads cannot become a false toggle in one layer only.
+        var boolValue: Bool? {
+            ProtocolDomain.boolean(from: value)
+        }
     }
 
     var onState: ((State) -> Void)?
@@ -26,6 +33,7 @@ final class GlueClient: NSObject, StreamDelegate {
     private var inputStream: InputStream?
     private var outputStream: OutputStream?
     private var inBuffer = Data()
+    private var frameParser = GlueFrameParser()
     private(set) var state: State = .disconnected
 
     // Thread ownership: ALL transport state, stream references, buffers, and
@@ -55,6 +63,8 @@ final class GlueClient: NSObject, StreamDelegate {
                     inp.open()
                     out.open()
                     self.treeRequested = false
+                    self.inBuffer.removeAll()
+                    self.frameParser.reset()
                     // Do NOT claim .connected yet: Stream.getStreamsToHost
                     // hands back streams even when the port is refused — the
                     // failure only surfaces later (the streams error out, or
@@ -92,6 +102,7 @@ final class GlueClient: NSObject, StreamDelegate {
             self.inputStream = nil
             self.outputStream = nil
             self.inBuffer.removeAll()
+            self.frameParser.reset()
             self.treeRequested = false
             self.sawMeter = false
             self.setState(.disconnected)
@@ -228,7 +239,7 @@ final class GlueClient: NSObject, StreamDelegate {
         // The pure parser owns resynchronization and checksum gating. It
         // returns only complete valid payloads and leaves any partial frame
         // (or garbage tail) in the buffer for the next stream read.
-        let result = GlueFrameParser.parse(inBuffer)
+        let result = frameParser.parseAvailable(inBuffer)
         for payload in result.frames { handleFrame(payload) }
         inBuffer = result.remaining
     }
@@ -285,66 +296,36 @@ final class GlueClient: NSObject, StreamDelegate {
 
 // MARK: - Tree helpers
 
+/// Compatibility wrappers for the pure tree rules in `TreeDomain`. Keeping
+/// these names avoids changing existing callers while ensuring there is only
+/// one traversal/property-decoding implementation.
 extension GlueClient {
 
     static func findNode(in node: [String: Any], type: String) -> [String: Any]? {
-        if node["type"] as? String == type { return node }
-        for c in node["children"] as? [[String: Any]] ?? [] {
-            if let r = findNode(in: c, type: type) { return r }
-        }
-        return nil
+        TreeDomain.findNode(in: node, type: type)
     }
 
-    /// The connected Quartet's serial: the device node's `type` (e.g.
-    /// "quartet1528B15CEE547FA"). Path-ids are hashed per-serial, so the
-    /// serial selects the PathIds table — see PathIds.select.
     static func quartetSerial(in node: [String: Any]) -> String? {
-        if let t = node["type"] as? String, t.hasPrefix("quartet") { return t }
-        for c in node["children"] as? [[String: Any]] ?? [] {
-            if let r = quartetSerial(in: c) { return r }
-        }
-        return nil
+        TreeDomain.quartetSerial(in: node)
     }
 
-    // Tree props arrive as the JUCE var types the reader decodes: doubles
-    // as Double, ints as Int32, bools as Bool. A plain `as? Int` silently
-    // fails on Int32 (and on Bool) — always nil — which made every int-ish
-    // property (mute/dim/sum/phantom/…) read as unknown from the tree and
-    // then "snap back" on the next tree poll. Go through NSNumber instead.
     static func doubleProp(_ node: [String: Any]?, _ name: String) -> Double? {
-        let v = (node?["props"] as? [String: Any])?[name]
-        return (v as? Double) ?? (v as? NSNumber)?.doubleValue
+        TreeDomain.doubleProp(node, name)
     }
 
     static func intProp(_ node: [String: Any]?, _ name: String) -> Int? {
-        guard let props = (node?["props"] as? [String: Any]) else { return nil }
-        return intIn(props, name)
+        TreeDomain.intProp(node, name)
     }
 
-    /// Tree boolean properties are protocol 0/1 values. Invalid integers
-    /// remain unknown instead of being coerced to false.
     static func boolProp(_ node: [String: Any]?, _ name: String) -> Bool? {
-        guard let props = (node?["props"] as? [String: Any]) else { return nil }
-        return boolIn(props, name)
+        TreeDomain.boolProp(node, name)
     }
 
-    /// Raw-props counterpart used by Settings' touchscreen flags.
     static func boolIn(_ props: [String: Any], _ name: String) -> Bool? {
-        guard let value = intIn(props, name) else { return nil }
-        switch value {
-        case 0: return false
-        case 1: return true
-        default: return nil
-        }
+        TreeDomain.boolIn(props, name)
     }
 
-    /// Over a raw props dictionary (no node wrapper) — handles bool-typed,
-    /// int-typed and string-stored numeric tree props.
     static func intIn(_ props: [String: Any], _ name: String) -> Int? {
-        guard let v = props[name] else { return nil }
-        if let b = v as? Bool { return b ? 1 : 0 }
-        if let i = v as? Int { return i }
-        if let s = v as? String { return Int(s) }
-        return (v as? NSNumber)?.intValue
+        TreeDomain.intIn(props, name)
     }
 }

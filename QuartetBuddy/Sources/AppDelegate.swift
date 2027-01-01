@@ -67,13 +67,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Glue boolean events contain exactly one 0/1 byte; anything else is
-    /// unknown and must not become a false toggle by coercion.
-    private func eventBool(_ event: GlueClient.SetPropertyEvent) -> Bool? {
-        guard event.value.count == 1, let byte = event.value.first else { return nil }
-        return DirectUSBClient.boolean(fromByte: byte)
-    }
-
     var talkbackOn = false
     var talkbackMomentary = false
 
@@ -159,13 +152,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return ok
     }
 
-    /// The single write-transport policy. Glue is preferred only while it is
-    /// actually connected; otherwise AppDelegate opens/uses direct USB, or
-    /// reports unavailable. The controller never makes this decision.
+    /// Shared write-transport policy for writes that have both mappings. Glue
+    /// is preferred only while it is actually connected; otherwise AppDelegate
+    /// opens/uses direct USB, or reports unavailable. The controller never
+    /// makes this decision. Direct-only mixer/pad/routing writes, Glue-only
+    /// saved-trim tree sync, and identify's documented direct-first fallback
+    /// are intentional exceptions rather than hidden second policies.
     private enum WriteTransport { case glue, direct, unavailable }
     private func writeTransport() -> WriteTransport {
         if glue.state == .connected { return .glue }
         return ensureDirectUSB() ? .direct : .unavailable
+    }
+
+    /// Hardware names have a Glue mapping but no direct-USB register mapping.
+    /// Route the decision through the same policy and report an honest failure
+    /// instead of attempting a Glue write while offline and logging success.
+    private func writeHardwareName(_ path: String, _ name: String) -> Bool {
+        switch writeTransport() {
+        case .glue:
+            guard let id = PathIds.dev(path) else {
+                QBLog.log("transport: no Glue id for hardware name \(path)")
+                return false
+            }
+            return glue.setString(id: id, name)
+        case .direct:
+            QBLog.log("transport: direct USB has no hardware-name mapping for \(path)")
+            return false
+        case .unavailable:
+            return false
+        }
     }
 
     /// THE SINGLE SYNC CHAIN (Nov 26 v3). Every slow-path step — the open
@@ -602,7 +617,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func speakerMuteFromDevice() -> Bool? {
         guard glue.state != .connected, directUSB.opened else { return nil }
         guard let v = directUSB.readInput(input: 0, bRequest: 0x35),
-              let muted = DirectUSBClient.boolean(fromByte: v) else { return nil }
+              let muted = ProtocolDomain.boolean(fromByte: v) else { return nil }
         return muted
     }
 
@@ -674,6 +689,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// stomp trims the unit already carries. Out-of-range saved values are
     /// clamped (the in-range value is rewritten back to the key) so the
     /// push can never leave the window.
+    /// Tree-arrival saved-trim sync is intentionally Glue-only: it runs from
+    /// a live Glue tree. Interactive settings trim writes use `writeTransport()`
+    /// and can use direct USB instead.
     private func syncSavedHardwareTrims() {
         guard case .connected = glue.state, PathIds.activeSerial != nil else { return }
         var pushedAny = false
@@ -1009,10 +1027,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // per-serial, so pick this unit's id table before anything else.
         PathIds.select(serial: GlueClient.quartetSerial(in: tree))
         if glue.state == .connected { syncSavedHardwareTrims() }
-        // The control window's tree update owns the canonical input/monitor
-        // state. AppDelegate reads that same store instead of maintaining a
-        // second output model with different missing-property semantics.
-        let liveGains = QuartetControlController.shared.updateTree(tree)
+        // DeviceState owns the canonical input/monitor merge and commit. The
+        // composition root applies it directly; the control window receives
+        // only its tree-derived metadata, not a second state-mutation path.
+        let liveGains = deviceState.apply(tree: tree)
+        QuartetControlController.shared.updateTreeMetadata(tree)
         if let mainGain = liveGains.mainGain, let headphoneGain = liveGains.headphonesGain,
            GainDomain.isValidDB(mainGain), GainDomain.isValidDB(headphoneGain) {
             gainKnown = true
@@ -1069,19 +1088,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.syncMacSlider()
                 }
             case PathIds.active.hwout0Mute where event.tag == 3:
-                if let on = self.eventBool(event) { self.setMuted(.mainOut, on) }
+                if let on = event.boolValue { self.setMuted(.mainOut, on) }
             case PathIds.active.hwout1Mute where event.tag == 3:
-                if let on = self.eventBool(event) { self.setMuted(.headphones, on) }
+                if let on = event.boolValue { self.setMuted(.headphones, on) }
             case PathIds.active.hwout0Dim where event.tag == 3:
-                if let on = self.eventBool(event) { self.speakerDim = on }
+                if let on = event.boolValue { self.speakerDim = on }
             case let id where event.tag == 3 && PathIds.active.hwout0Sum == id:
-                if let on = self.eventBool(event) { self.speakerSum = on }
+                if let on = event.boolValue { self.speakerSum = on }
             case let id where event.tag == 3 && PathIds.active.hwout1Dim == id:
-                if let on = self.eventBool(event) { self.headphoneDim = on }
+                if let on = event.boolValue { self.headphoneDim = on }
             case let id where event.tag == 3 && PathIds.active.hwout1Sum == id:
-                if let on = self.eventBool(event) { self.headphoneSum = on }
+                if let on = event.boolValue { self.headphoneSum = on }
             case PathIds.talkbackOn where event.tag == 3:
-                if let on = self.eventBool(event) { self.talkbackOn = on }
+                if let on = event.boolValue { self.talkbackOn = on }
             default:
                 break
             }
@@ -2006,7 +2025,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// after 6 s (the daemon's timing). Returns false when the device
     /// can't be opened (the glue fallback applies).
     private func tryDirectIdentify(on: Bool) -> Bool {
-        if !directUSB.opened && !directUSB.open() {
+        // Keep the documented direct-first identify behavior, but use the
+        // same lazy-session opener as the other direct writes.
+        guard ensureDirectUSB() else {
             QBLog.log("directUSB: unavailable — \(directUSB.lastError); falling back to glue")
             return false
         }
@@ -2165,34 +2186,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async { self?.lastPhysicalMove = Date() }
             control?.triggerDeviceSweep()
         }
-        control.readInputDirect = { [weak self] i, bReq in
-            guard let self, self.glue.state != .connected, self.directUSB.hasSession else {
-                return nil
-            }
+        // The sweep snapshots transport eligibility on main before dispatch.
+        // Capture only the client reference here: this closure runs on the
+        // serial read queue and must not inspect Glue/session state off main.
+        let usb = self.directUSB
+        control.readInputDirect = { i, bReq in
             // i ≥ 100 = the monitor slot (i-100); below = the input index
             let idx = i >= 100 ? UInt16(i - 100) : UInt16(i)
-            return self.directUSB.readInput(input: idx, bRequest: bReq)
+            return usb.readInput(input: idx, bRequest: bReq)
         }
         control.usesDirectTransport = { [weak self] in
             guard let self else { return false }
             // Read/poll policy only; writes use writeTransport() below.
             return self.glue.state != .connected && self.directUSB.hasSession
-        }
-        control.onInputPhantom = { [weak self] i, on in
-            guard let self, (0..<4).contains(i) else { return false }
-            switch self.writeTransport() {
-            case .glue:
-                guard let id = PathIds.active.hwinPhantom[i], !id.isEmpty else {
-                    QBLog.log("transport: no Glue phantom id for input \(i + 1)")
-                    return false
-                }
-                return self.glue.setBool(id: id, on)
-            case .direct:
-                return self.directUSB.setPhantom(input: UInt16(i), on: on)
-            case .unavailable:
-                QBLog.log("transport: no transport for input phantom write")
-                return false
-            }
         }
         control.onInputFlag = { [weak self] reg, i, on in
             guard let self, (0..<4).contains(i) else { return false }
@@ -2207,7 +2213,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let relative else { return false }
             switch self.writeTransport() {
             case .glue:
-                guard let id = PathIds.dev("hwin/hwin\(i)/\(relative)") else {
+                // Phantom keeps the active/learned table entry used by the
+                // former dedicated callback; other flags use their canonical
+                // device path. Both still share this one write callback.
+                let id = reg == 0x15
+                    ? PathIds.active.hwinPhantom[i]
+                    : PathIds.dev("hwin/hwin\(i)/\(relative)")
+                guard let id, !id.isEmpty else {
                     QBLog.log("transport: no Glue id for input \(i + 1) register 0x\(String(reg, radix: 16))")
                     return false
                 }
@@ -2262,7 +2274,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return false
             }
         }
-        control.isGlueConnected = { [weak self] in
+        control.isDeviceUsable = { [weak self] in
             guard let self else { return false }
             if self.glue.state == .connected, self.quartetPresence.isConnected { return true }
             // Nov 26 TRUTHFUL (v5): "connected" = the session answers AND
@@ -2428,14 +2440,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         settingsWindow.writeLineOutLevel = { [weak self] i, v in
             guard let self else { return }
-            if self.glue.state == .connected, let id = PathIds.dev("hwout/hwout\(i + 2)/analogRefLevel") {
-                QBLog.log("settings: hwout\(i + 2).analogRefLevel = \(v)")
-                self.glue.setInt(id: id, Int32(v))
-                return
+            switch self.writeTransport() {
+            case .glue:
+                guard let id = PathIds.dev("hwout/hwout\(i + 2)/analogRefLevel") else {
+                    QBLog.log("settings: no Glue id for hwout\(i + 2).analogRefLevel")
+                    return
+                }
+                let ok = self.glue.setInt(id: id, Int32(v))
+                QBLog.log("settings: hwout\(i + 2).analogRefLevel = \(v) via Glue (\(ok ? "ok" : "FAILED"))")
+            case .direct:
+                // 11.7 offline: 0xb6 wIndex = out−2, +4dBu=0 / −10dBV=1.
+                // writeTransport() has already opened the direct session.
+                let ok = self.directUSB.setOutputFlag(0xb6, output: UInt16(i), on: v == 3)
+                QBLog.log("settings: hwout\(i + 2).analogRefLevel = \(v) via directUSB (\(ok ? "ok" : "FAILED"))")
+            case .unavailable:
+                QBLog.log("settings: no transport for hwout\(i + 2).analogRefLevel")
             }
-            // 11.7 offline: 0xb6 wIndex = out−2, +4dBu=0 / −10dBV=1
-            let ok = self.directUSB.setOutputFlag(0xb6, output: UInt16(i), on: v == 3)
-            QBLog.log("settings: hwout\(i + 2).analogRefLevel = \(v) via directUSB (\(ok ? "ok" : "FAILED"))")
         }
         // Line-out firmware TRIM (Settings ▸ Quartet ▸ Outputs).
         // The strips' `trim` is a dB double applied by the firmware at the
@@ -2482,25 +2502,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settingsWindow.writeHwoutTrim = { [weak self] pair, db in
             guard let self else { return }
             let db = min(GainDomain.hardwareTrimMax, max(GainDomain.hardwareTrimMin, db))
-            if self.glue.state == .connected {
+            switch self.writeTransport() {
+            case .glue:
                 for h in Self.hwoutTrimNodes[pair] ?? [] {
-                    guard let id = PathIds.dev("hwout/\(h)/trim") else { continue }
-                    self.glue.setDouble(id: id, db)
+                    guard let id = PathIds.dev("hwout/\(h)/trim") else {
+                        QBLog.log("settings: no Glue id for \(h).trim")
+                        continue
+                    }
+                    let ok = self.glue.setDouble(id: id, db)
+                    QBLog.log("settings: \(h).trim = \(db) via Glue (\(ok ? "ok" : "FAILED"))")
                 }
-            } else {
-                // 11.7 offline: 0x18 wIndex = out−2, value = |dB|×10 (attenuation)
+            case .direct:
+                // 11.7 offline: 0x18 wIndex = out−2, value = |dB|×10
+                // (attenuation). writeTransport() opened the session first.
                 for h in Self.hwoutTrimNodes[pair] ?? [] {
                     let idx = Int(h.dropFirst("hwout".count)) ?? 0
                     let ok = self.directUSB.setOutputTrim(output: UInt16(max(0, idx - 2)), db: db)
                     QBLog.log("settings: \(h).trim = \(db) via directUSB (\(ok ? "ok" : "FAILED"))")
                 }
+            case .unavailable:
+                QBLog.log("settings: no transport for hardware trim pair \(pair)")
+                return
             }
             self.pushedHardwareTrims[pair] = db
             UserDefaults.standard.set(db, forKey: UserDefaultsKeys.hwoutTrim(pair))
             QBLog.log(String(format: "settings: hardware trim pair %d → %.1f dB", pair, db))
         }
         // Settings ▸ Quartet ▸ Channel Names — hardware inputs/outputs
-        // (glue string writes) and the app-side stereo-pair names.
+        // use the shared transport policy (Glue is their only hardware
+        // mapping); app-side stereo-pair names remain local.
         settingsWindow.readNames = { [weak self] in
             guard let self, let dev = self.deviceNode() else { return nil }
             var out: [String] = []
@@ -2520,16 +2550,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             switch i {
             case 0..<4:
-                if let id = PathIds.dev("hwin/hwin\(i)/name") {
-                    self.glue.setString(id: id, name)
-                    QBLog.log("settings: hwin\(i).name = '\(name)'")
-                }
+                let ok = self.writeHardwareName("hwin/hwin\(i)/name", name)
+                QBLog.log("settings: hwin\(i).name = '\(name)' (\(ok ? "ok" : "FAILED"))")
             case 4..<12:
                 let o = i - 4
-                if let id = PathIds.dev("hwout/hwout\(o)/name") {
-                    self.glue.setString(id: id, name)
-                    QBLog.log("settings: hwout\(o).name = '\(name)'")
-                }
+                let ok = self.writeHardwareName("hwout/hwout\(o)/name", name)
+                QBLog.log("settings: hwout\(o).name = '\(name)' (\(ok ? "ok" : "FAILED"))")
             case 12..<16:
                 let p = i - 12
                 QuartetControlController.setSavedName(p, name)
@@ -2600,23 +2626,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // (the routing's boot push lives in pushSavedRouting() — called
         // from the direct-session open)
-        settingsWindow.writePadAssignment = { [weak self] slot, value in
-            guard let self else { return }
-            let names = ["Touchpad_A", "Touchpad_B", "Touchpad_C", "Encoder_Push"]
-            guard slot >= 0, slot < names.count else { return }
-            // 11.7: ONE write — the device's flash commits it (the
-            // power-cycle test verified the persistence). The encoder's
-            // enum = its own short list (the toggles live there only).
-            let byte = slot < 3 ? Self.padCodeToByte[value]
-                                : Self.encoderCodeToByte[value]
-            guard let byte else {
-                QBLog.log("settings: pad code \(String(value, radix: 16)) has no device enum byte for this slot")
-                return
-            }
-            let (reg, idx) = Self.padRegister(slot: slot)
-            let ok = self.directUSB.setRawByte(reg, index: idx, byte: byte)
-            QBLog.log("settings: pad \(names[slot]) ← \(String(value, radix: 16)) (0x\(String(reg, radix: 16))=\(String(byte, radix: 16))) \(ok ? "ok — the device remembers" : "FAILED")")
-        }
         NotificationCenter.default.addObserver(forName: .init("qb.momentaryChanged"),
                                                object: nil, queue: .main) { [weak self] _ in
             self?.talkbackMomentary = UserDefaults.standard.bool(forKey: UserDefaultsKeys.talkbackMomentary)
