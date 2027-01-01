@@ -46,9 +46,6 @@ final class OSVolumeMirror {
     private static var recoveryTimer: Timer?
     private static var recoveryTries = 0
 
-    /// kAudioHardwareUnknownPropertyError — 'who!'
-    private static let whoErr: OSStatus = 2003332927
-
     private var listenedDevice: AudioDeviceID?
     private var listenerProc: AudioObjectPropertyListenerProc?
     private var cachedDeviceID: AudioDeviceID?
@@ -77,11 +74,6 @@ final class OSVolumeMirror {
     /// *now* (muting the just-switched-to output — observed Oct 19 2026).
     /// See muteChanged().
     private var lastMute: Bool?
-    /// The OS mute state the mirror is waiting for after a target switch
-    /// (see syncMuteAfterSwitch(to:)). While set, mute notifications are
-    /// absorbed until one matches — they are the macOS auto-unmute (volume
-    /// write) plus our own mute write echoing back, never a real F10 press.
-    private var absorbUntilMute: Bool?
     /// True after a volume-target switch whose OS mute write FAILED: the OS
     /// mute flag is stale — it still reflects the PREVIOUS target's last F10
     /// state. The next OS mute change is that stale state being cleared
@@ -156,10 +148,10 @@ final class OSVolumeMirror {
     /// cache, a full device scan only happens on a miss (e.g. after replug).
     /// Main-thread only (enforce and the listener callback both run there).
     private func device() -> AudioDeviceID? {
-        if let id = cachedDeviceID, DefaultDeviceMonitor.deviceName(id) == "Quartet" {
+        if let id = cachedDeviceID, DeviceLookup.name(id) == "Quartet" {
             return id
         }
-        guard let id = Self.scanForQuartet() else {
+        guard let id = DeviceLookup.findQuartet() else {
             cachedDeviceID = nil
             return nil
         }
@@ -294,6 +286,7 @@ final class OSVolumeMirror {
     }
 
     private static func cancelRecoveryProbe() {
+        recoveryTries = 0
         recoveryTimer?.invalidate()
         recoveryTimer = nil
     }
@@ -328,11 +321,6 @@ final class OSVolumeMirror {
     /// once. RISK NOTED: a mute write wedged the driver once (Oct 18 2026) —
     /// so this is a single, loudly-logged write, and on failure it falls
     /// back to the absorb-only latch (noteTargetSwitch) instead.
-    ///
-    /// While absorbing (absorbUntilMute), the notifications expected are
-    /// the macOS auto-unmute from our own volume write plus this write's
-    /// own echo — never a real F10 press, which can't get through the
-    /// main-queue backlog ahead of them.
     func syncMuteAfterSwitch(to m: Bool) {
         // 11.7: THE OS MUTE WRITE IS GONE. It was cosmetic (syncing the
         // macOS mute flag to the newly selected output) but it WEDGED the
@@ -347,17 +335,6 @@ final class OSVolumeMirror {
     private func muteChanged() {
         guard let dev = device(),
               let m = Self.readMute(from: dev) else { return }
-        // Target just switched and the OS mute write succeeded: absorb the
-        // notifications until the flag settles on the requested state —
-        // they are our own volume-write auto-unmute + mute write echoing
-        // back, not real F10 requests (Oct 19: delivering them muted or
-        // unmuted the just-switched-to output).
-        if let expected = absorbUntilMute {
-            lastMute = m
-            if m == expected { absorbUntilMute = nil }
-            QBLog.log("mute sync: absorbed OS mute (\(m ? "on" : "off")) settling after target switch")
-            return
-        }
         // Target just switched and the OS mute write FAILED: this change
         // clears the previous output's stale OS mute (first F10 press,
         // macOS volume-write auto-unmute). Applying it muted/unmuted the
@@ -437,23 +414,6 @@ final class OSVolumeMirror {
         AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyVolumeScalar,
                                    mScope: kAudioDevicePropertyScopeOutput,
                                    mElement: kAudioObjectPropertyElementMain)
-    }
-
-    /// The Quartet's device id, by name (nil if not present in CoreAudio).
-    static func scanForQuartet() -> AudioDeviceID? {
-        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
-                                              mScope: kAudioObjectPropertyScopeGlobal,
-                                              mElement: kAudioObjectPropertyElementMain)
-        var size = UInt32(0)
-        let sys = AudioObjectID(kAudioObjectSystemObject)
-        guard AudioObjectGetPropertyDataSize(sys, &addr, 0, nil, &size) == noErr, size > 0 else {
-            return nil
-        }
-        var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
-        guard AudioObjectGetPropertyData(sys, &addr, 0, nil, &size, &ids) == noErr else {
-            return nil
-        }
-        return ids.first { DefaultDeviceMonitor.deviceName($0) == "Quartet" }
     }
 
     /// The slider's current level in dB (nil if it has no volume control).

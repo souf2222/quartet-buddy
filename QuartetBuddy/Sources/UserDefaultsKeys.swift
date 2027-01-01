@@ -30,4 +30,22 @@ enum UserDefaultsKeys {
     // Shortcuts
     static let volumeStep = "volumeStep"
     static let fineStep = "fineStep"
+    static let shortcutDefaultsVersion = "shortcutDefaultsVersion"
+    static let shortcutBindings = "shortcutBindings"
+    static let globalShortcutsEnabled = "globalShortcutsEnabled"
+
+    // Plug-in insert / talkback / login / knob interaction
+    static let insertEnabled = "insertEnabled"
+    static let talkbackMomentary = "momentary"
+    static let midiTrigger = "midiTrigger"
+    static let launchAtLogin = "launchAtLogin"
+    static let invertKnobScroll = "invertKnobScroll"
+    static let inputsBankPinned = "inputsBankPinned"
+    static let talkbackSourceInput = "talkback.sourceInput"
+
+    // Hardware output routing
+    static func hwoutRoute(_ slot: Int) -> String { "hwout.route.\(slot)" }
+
+    // Hardware mixer mute/solo flags
+    static func mixerChannel(_ key: String, _ plane: String, _ row: Int) -> String { "mixer.\(key).\(plane).\(row)" }
 }

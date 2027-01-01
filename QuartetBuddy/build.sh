@@ -57,7 +57,7 @@ swiftc -O \
     "$SRC/GlueProtocol.swift" \
     "$SRC/GlueClient.swift" \
     "$SRC/DirectUSBClient.swift" \
-    "$SRC/DefaultDeviceMonitor.swift" \
+    "$SRC/DeviceLookup.swift" \
     "$SRC/HotKey.swift" \
     "$SRC/HotKeyRecorder.swift" \
     "$SRC/Shortcuts.swift" \
@@ -71,7 +71,6 @@ swiftc -O \
     "$SRC/InsertServer.swift" \
     "$SRC/QuartetWindow.swift" \
     "$SRC/QuartetControlWindow.swift" \
-    "$SRC/QuickControlPanel.swift" \
     "$SRC/SettingsUI.swift" \
     "$SRC/SettingsWindow.swift" \
     "$SRC/MixerUI.swift" \

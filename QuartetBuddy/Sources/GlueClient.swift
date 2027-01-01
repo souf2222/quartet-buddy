@@ -18,7 +18,6 @@ final class GlueClient: NSObject, StreamDelegate {
     var onState: ((State) -> Void)?
     var onTree: (([String: Any]) -> Void)?          // parsed setEntireTree
     var onSetProperty: ((SetPropertyEvent) -> Void)?
-    var onRawRecord: ((GlueProtocol.ParsedRecord) -> Void)?
 
     /// Guards the one-time tree request per connection (hasSpaceAvailable
     /// fires repeatedly while the socket is idle).
@@ -162,12 +161,6 @@ final class GlueClient: NSObject, StreamDelegate {
                       data: GlueProtocol.setPropertyData(id: id, tag: .string, value: v)))
     }
 
-    func sendCommand(_ string: String) {
-        var d = Data(string.utf8)
-        d.append(0)
-        send(VTSRecord(type: VTSType.command.rawValue, flag: true, data: d))
-    }
-
     // MARK: receiving
 
     func stream(_ aStream: Stream, handle eventCode: Stream.Event) {
@@ -247,7 +240,6 @@ final class GlueClient: NSObject, StreamDelegate {
         } else {
             QBLog.log("glue: frame type \(record.type) checksumOK=\(record.checksumOK)")
         }
-        onRawRecord?(record)
         switch record.type {
         case VTSType.setEntireTree.rawValue:
             if let tree = parseTree(record.data) {

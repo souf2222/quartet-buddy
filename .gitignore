@@ -5,3 +5,4 @@ build/
 QuartetBuddy/assets/AppIcon.iconset/
 .tmp-instruments/
 *.zip
+/captures/

@@ -123,7 +123,6 @@ final class AutoGainEngine {
     }
 
     enum Phase: Equatable {
-        case idle
         case listening         // adaptive tracking — nudges every second
         case verifying
     }
@@ -179,7 +178,7 @@ final class AutoGainEngine {
             onFinished?(paramsList.first?.input ?? 0, "Auto Gain not wired", nil, nil, .failed)
             return
         }
-        guard let dev = Self.findQuartetDevice() else {
+        guard let dev = DeviceLookup.findQuartet() else {
             for p in paramsList {
                 onFinished?(p.input, "Quartet not found in Core Audio", nil, nil, .failed)
             }
@@ -333,8 +332,6 @@ final class AutoGainEngine {
                             Double(whole))
                     }
                 }
-            case .idle:
-                break
             }
         }
         if sessions.isEmpty { teardown() }
@@ -506,35 +503,6 @@ final class AutoGainEngine {
         }
         return Double(bitPattern: v)
     }
-
-    /// The Quartet's CoreAudio device id, by name (self-contained).
-    static func findQuartetDevice() -> AudioDeviceID? {
-        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
-                                              mScope: kAudioObjectPropertyScopeGlobal,
-                                              mElement: kAudioObjectPropertyElementMain)
-        var size = UInt32(0)
-        let sys = AudioObjectID(kAudioObjectSystemObject)
-        guard AudioObjectGetPropertyDataSize(sys, &addr, 0, nil, &size) == noErr, size > 0 else {
-            return nil
-        }
-        var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
-        guard AudioObjectGetPropertyData(sys, &addr, 0, nil, &size, &ids) == noErr else {
-            return nil
-        }
-        return ids.first { deviceName($0) == "Quartet" }
-    }
-
-    static func deviceName(_ dev: AudioDeviceID) -> String {
-        var addr = AudioObjectPropertyAddress(mSelector: kAudioObjectPropertyName,
-                                              mScope: kAudioObjectPropertyScopeGlobal,
-                                              mElement: kAudioObjectPropertyElementMain)
-        var name = "" as CFString
-        var size = UInt32(MemoryLayout<CFString>.size)
-        guard AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &name) == noErr else {
-            return ""
-        }
-        return name as String
-    }
 }
 
 // MARK: - input capture (device-level IOProc)
@@ -608,7 +576,6 @@ final class InputTap {
     private(set) var isRunning = false
     /// Channels tracked (sorted; empty = nothing pushed).
     private var channels: [Int] = []
-    private var channelSet: Set<Int> = []
 
     private var device: AudioDeviceID = 0
     private var windowFrames = 960                       // 20 ms @ 48 kHz
@@ -632,7 +599,6 @@ final class InputTap {
         }
         self.device = device
         self.channels = channels.sorted()
-        channelSet = Set(self.channels)
         windowFrames = max(16, Int((Self.deviceSampleRate(device) * 0.02).rounded()))
         accFrames = [Int](repeating: 0, count: self.channels.count)
         accSumSq = [Double](repeating: 0, count: self.channels.count)

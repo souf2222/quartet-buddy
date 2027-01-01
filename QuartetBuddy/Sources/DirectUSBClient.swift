@@ -177,8 +177,6 @@ final class DirectUSBClient {
         }
     }
 
-    var isAvailable: Bool { opened }
-
     // MARK: - commands
 
     /// The front-panel identify blink. The daemon sends the on/off pair
@@ -322,44 +320,6 @@ final class DirectUSBClient {
         } else {
             ctx.release()
             QBLog.log("directUSB: HID watcher failed \(r)")
-        }
-    }
-
-    /// The 7-byte status poll (bRequest 0x29, wIndex = 0) — the device's
-    /// change broadcast; byte3 flips on activity (the captures show
-    /// 0x40 ↔ 0x00). The change-gate reads ONLY this when idle.
-    func readStatus() -> [UInt8]? {
-        guard let dev = device else { return nil }
-        var req = IOUSBDeviceRequest()
-        req.bmRequestType = 0xC0
-        req.bRequest = 0x29
-        req.wLength = 7
-        let d = NSMutableData(data: Data(repeating: 0, count: 7))
-        do {
-            try sendSync(dev, req, data: d, timeout: 0.3)
-            return (d as Data).map { $0 }
-        } catch {
-            noteDead(error as NSError)
-            return nil
-        }
-    }
-
-    /// The 60-byte CHANGE-BITMAP (bRequest 0x14) — the device's event
-    /// summary: all-zero when nothing changed; the set bits = the changed
-    /// registers (read-to-clear). The decode session logs the bitmap.
-    func readChangeBitmap() -> [UInt8]? {
-        guard let dev = device else { return nil }
-        var req = IOUSBDeviceRequest()
-        req.bmRequestType = 0xC0
-        req.bRequest = 0x14
-        req.wLength = 60
-        let d = NSMutableData(data: Data(repeating: 0, count: 60))
-        do {
-            try sendSync(dev, req, data: d, timeout: 0.3)
-            return (d as Data).map { $0 }
-        } catch {
-            noteDead(error as NSError)
-            return nil
         }
     }
 
@@ -601,10 +561,6 @@ final class DirectUSBClient {
         setMixerVolume(mixer: 0, channel: channel, db: db)
     }
 
-    func readMixerCell(mixer: UInt16, channel: UInt16, bRequest: UInt8) -> UInt8? {
-        readCell(wValue: mixer, index: channel, bRequest: bRequest)
-    }
-
     /// The mixer channel MUTE — sweep-VERIFIED: 0x4F, wIndex = the channel
     /// (0…12, 14 = the master), 1 byte 0/1. The plane = wValue (see the
     /// fader).
@@ -616,19 +572,6 @@ final class DirectUSBClient {
     @discardableResult
     func setMixerMute(channel: UInt16, mute: Bool) -> Bool {
         setMixerMute(mixer: 0, channel: channel, mute: mute)
-    }
-
-    /// The mixer channel pan — sweep-VERIFIED: 0x4D, wIndex = the channel,
-    /// value = round(pan × 128) (0.5 = center = 0x40). The plane = wValue.
-    @discardableResult
-    func setMixerPan(mixer: UInt16, channel: UInt16, pan: Double) -> Bool {
-        let clamped = Swift.max(0, Swift.min(128, Int((pan * 128).rounded())))
-        return setRawByteValue(0x4D, wValue: mixer, index: channel, byte: UInt8(clamped))
-    }
-
-    @discardableResult
-    func setMixerPan(channel: UInt16, pan: Double) -> Bool {
-        setMixerPan(mixer: 0, channel: channel, pan: pan)
     }
 
     /// The analog-output TRIM — sweep-VERIFIED: 0x18, wIndex = out−2
@@ -654,21 +597,4 @@ final class DirectUSBClient {
         }
     }
 
-    /// The device state poll — the 7-byte response block (nil on error).
-    func poll() -> [UInt8]? {
-        guard let dev = device else { return nil }
-        var req = IOUSBDeviceRequest()
-        req.bmRequestType = 0xC0
-        req.bRequest = 0x29
-        req.wLength = 7
-        let d = NSMutableData(data: Data(repeating: 0, count: 7))
-        do {
-            try sendSync(dev, req, data: d, timeout: 0.5)
-            return (d as Data).map { $0 }
-        } catch {
-            noteDead(error as NSError)
-            lastError = "poll: \(error.localizedDescription)"
-            return nil
-        }
-    }
 }

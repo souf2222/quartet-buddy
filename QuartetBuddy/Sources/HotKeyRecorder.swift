@@ -34,7 +34,7 @@ enum HotKeyRecorder {
         }
     }
 
-    static func record(title: String, subtitle: String = "Press the key combination (⌘/⌥/⌃ + key, Esc to cancel)",
+    static func record(title: String, subtitle: String = "Press the key combination (⌘/⌥/⌃ + key)",
                       onCombo: @escaping (HotKeyManager.Combo?) -> Void) {
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 320, height: 140),
                             styleMask: [.titled, .closable],

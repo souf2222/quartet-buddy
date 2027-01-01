@@ -48,9 +48,6 @@ final class HotKeyManager {
     /// by polling the physical key state (see watchRelease) plus a safety
     /// auto-release in case the event is lost.
     var onHotKeyUp: (() -> Void)?
-    /// True while the physical key for the registered combo is down.
-    private(set) var keyIsDown = false
-
     private let signature: OSType
     private let hotKeyId: UInt32
     private var ref: EventHotKeyRef?
@@ -86,14 +83,13 @@ final class HotKeyManager {
             self.ref = nil
         }
         combo = nil
-        stopReleaseWatch(release: false)
+        stopReleaseWatch()
     }
 
     /// Poll the physical key state until the key is released, then fire
     /// onHotKeyUp. A safety deadline force-releases a stuck watch.
     private func watchRelease() {
         guard onHotKeyUp != nil, let combo else { return }
-        keyIsDown = true
         let started = Date()
         releaseTimer?.invalidate()
         releaseTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] t in
@@ -101,19 +97,14 @@ final class HotKeyManager {
             let down = CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(combo.keyCode))
             if !down || Date().timeIntervalSince(started) >= Self.maxHold {
                 t.invalidate()
-                self!.keyIsDown = false
                 self!.onHotKeyUp?()
             }
         }
     }
 
-    private func stopReleaseWatch(release: Bool) {
+    private func stopReleaseWatch() {
         releaseTimer?.invalidate()
         releaseTimer = nil
-        if release, keyIsDown {
-            keyIsDown = false
-            onHotKeyUp?()
-        }
     }
 
     /// Key-down entry point (registry dispatch): fire the action, then

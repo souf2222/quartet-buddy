@@ -12,9 +12,10 @@ import ServiceManagement
 /// trim / reference levels) with Controls / Channel Names / Outputs
 /// sub-sections.
 /// Processing combines the audio-engine config with Auto Gain and plug-in
-/// configuration. Hotkey registration and MIDI learning stay owned by
-/// AppDelegate — this window calls back through the closures it wires up.
-/// Shortcut bindings live in ShortcutManager (wired in as `shortcuts`).
+/// configuration. Hotkey registration is owned by ShortcutManager /
+/// HotKeyManager (wired in as `shortcuts`); MIDI learning is wired via
+/// the `onMidiLearn` / `onMidiClear` / `isMidiLearning` / `onMidiCancel`
+/// closures AppDelegate sets up.
 final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
     /// Wired by AppDelegate.
@@ -412,7 +413,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
     /// the value (classic mouse-wheel convention — "wheel down = more"),
     /// the reverse of the natural trackpad direction. Read live by
     /// GainKnob.scrollWheel.
-    static let invertScrollKey = "invertKnobScroll"
+    static let invertScrollKey = UserDefaultsKeys.invertKnobScroll
 
     private func buildGeneral(into body: NSStackView) {
         // STARTUP — app-local concern.
@@ -1263,10 +1264,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
     // the flags persist in defaults)
 
     private func mixFlag(_ key: String, _ plane: Int, _ row: Int) -> Bool {
-        UserDefaults.standard.bool(forKey: "mixer.\(key).\(plane).\(row)")
+        UserDefaults.standard.bool(forKey: UserDefaultsKeys.mixerChannel(key, String(plane), row))
     }
     private func setMixFlag(_ key: String, _ plane: Int, _ row: Int, _ v: Bool) {
-        UserDefaults.standard.set(v, forKey: "mixer.\(key).\(plane).\(row)")
+        UserDefaults.standard.set(v, forKey: UserDefaultsKeys.mixerChannel(key, String(plane), row))
     }
 
     /// A row is silent when muted, or when another row in the mixer solos.
@@ -2407,7 +2408,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
     @objc private func insertToggled(_ sender: NSButton) {
         guard !pluginSuppress else { return }
         let on = sender.state == .on
-        UserDefaults.standard.set(on, forKey: "insertEnabled")
+        UserDefaults.standard.set(on, forKey: UserDefaultsKeys.insertEnabled)
         InsertServer.shared.setRunning(on)
         rebuildProcessing()
     }
@@ -2558,7 +2559,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
         midiSuppress = true
         defer { midiSuppress = false }
         behaviorPopup.selectItem(
-            at: UserDefaults.standard.bool(forKey: "momentary") ? 1 : 0)
+            at: UserDefaults.standard.bool(forKey: UserDefaultsKeys.talkbackMomentary) ? 1 : 0)
         if isMidiLearning?() == true {
             midiStatusField.stringValue = "Press a MIDI control…"
             midiLearnButton.isHidden = true
@@ -2569,7 +2570,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
         midiLearnButton.isHidden = false
         midiClearButton.isHidden = false
         midiCancelButton.isHidden = true
-        if let data = UserDefaults.standard.data(forKey: "midiTrigger"),
+        if let data = UserDefaults.standard.data(forKey: UserDefaultsKeys.midiTrigger),
            let t = try? JSONDecoder().decode(MidiWatcher.Trigger.self, from: data) {
             midiStatusField.stringValue =
                 "\(t.kind == .note ? "Note" : "CC") \(t.number) · Ch \(t.channel + 1)"
@@ -2583,7 +2584,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
     @objc private func behaviorChanged(_ sender: NSPopUpButton) {
         guard !midiSuppress else { return }
         let momentary = sender.indexOfSelectedItem == 1
-        UserDefaults.standard.set(momentary, forKey: "momentary")
+        UserDefaults.standard.set(momentary, forKey: UserDefaultsKeys.talkbackMomentary)
         NotificationCenter.default.post(name: .init("qb.momentaryChanged"), object: nil)
         QBLog.log("settings: talkback behavior = \(momentary ? "hold to talk" : "toggle")")
     }
@@ -2633,7 +2634,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
             } else {
                 try service.unregister()
             }
-            UserDefaults.standard.set(want, forKey: "launchAtLogin")
+            UserDefaults.standard.set(want, forKey: UserDefaultsKeys.launchAtLogin)
             QBLog.log("settings: login item \(want ? "registered" : "unregistered")")
         } catch {
             QBLog.log("settings: login item error — \(error.localizedDescription)")
