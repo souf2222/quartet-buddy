@@ -256,7 +256,8 @@ final class AutoGainEngine {
                 cancel(input: i, reason: "input mode changed")
                 continue
             }
-            if id == s.params.activeGainId, tag == 4, let v = Self.readDouble(value) {
+            if id == s.params.activeGainId, tag == 4,
+               let v = GlueProtocol.double(from: value) {
                 if abs(v - s.lastWrittenGain) <= 0.05 { continue }   // our echo
                 cancel(input: i, reason: "gain changed by hand")
             }
@@ -520,14 +521,6 @@ final class AutoGainEngine {
         (x * 10).rounded(.down) / 10
     }
 
-    private static func readDouble(_ data: Data) -> Double? {
-        guard data.count >= 8 else { return nil }
-        var v: UInt64 = 0
-        for i in stride(from: 7, through: 0, by: -1) {
-            v = (v << 8) | UInt64(data[data.startIndex + i])
-        }
-        return Double(bitPattern: v)
-    }
 }
 
 // MARK: - input capture (device-level IOProc)

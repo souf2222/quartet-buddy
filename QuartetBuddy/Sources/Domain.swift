@@ -86,6 +86,25 @@ enum GainDomain {
         return -Double(byte)
     }
 
+    /// Direct-USB line-output reference level (0xb6): 0 = +4 dBu (raw
+    /// mode 2), 1 = −10 dBV (raw mode 3). Every other byte is unknown.
+    static func lineOutRefLevel(fromByte byte: UInt8) -> Int? {
+        switch byte {
+        case 0: return 2
+        case 1: return 3
+        default: return nil
+        }
+    }
+
+    /// Direct-USB hardware trim (0x18): attenuation in tenths of a dB.
+    /// Decode only inside the hardware trim domain; sentinels and other
+    /// bytes must remain unknown rather than becoming plausible levels.
+    static func hardwareTrim(fromByte byte: UInt8) -> Double? {
+        let db = -Double(byte) / 10.0
+        guard db >= hardwareTrimMin, db <= hardwareTrimMax else { return nil }
+        return db
+    }
+
     /// Menu/tooltip presentation never turns unknown or corrupt state into
     /// a real zero. A known zero still renders as 0.0 dB.
     static func displayDB(_ db: Double?) -> String {
@@ -122,9 +141,9 @@ enum ProtocolDomain {
     }
 }
 
-/// Pure ValueTree traversal and property decoding. GlueClient keeps thin
-/// compatibility wrappers, while DeviceState and other non-transport layers
-/// use these rules directly instead of depending on a socket client.
+/// Pure ValueTree traversal and property decoding. DeviceState and the other
+/// non-transport layers use these rules directly instead of depending on a
+/// socket client or compatibility wrappers.
 enum TreeDomain {
     static func findNode(in node: [String: Any], type: String) -> [String: Any]? {
         if node["type"] as? String == type { return node }
@@ -132,6 +151,24 @@ enum TreeDomain {
             if let found = findNode(in: child, type: type) { return found }
         }
         return nil
+    }
+
+    /// Index the requested node types in one depth-first walk. The first
+    /// occurrence of each type is retained, matching `findNode` semantics.
+    static func nodes(in node: [String: Any], types: Set<String>) -> [String: [String: Any]] {
+        var found: [String: [String: Any]] = [:]
+        collectNodes(in: node, types: types, into: &found)
+        return found
+    }
+
+    private static func collectNodes(in node: [String: Any], types: Set<String>,
+                                     into found: inout [String: [String: Any]]) {
+        if let type = node["type"] as? String, types.contains(type), found[type] == nil {
+            found[type] = node
+        }
+        for child in node["children"] as? [[String: Any]] ?? [] {
+            collectNodes(in: child, types: types, into: &found)
+        }
     }
 
     /// The connected Quartet's serial: the device node's `type` (for example

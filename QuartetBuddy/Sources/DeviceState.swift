@@ -14,6 +14,18 @@ final class DeviceState {
 
     var gainKnown = false
 
+    /// The canonical result of one SetProperty event. State arrays are the
+    /// proposed commit; side-effect fields let the composition root update
+    /// the macOS slider and talkback without decoding the event again.
+    struct SetPropertyReduction {
+        var inputs: [InputState]
+        var monitors: [MonitorState]
+        var changed: Bool
+        var gainOutput: OutputTarget?
+        var gain: Double?
+        var talkbackOn: Bool?
+    }
+
     var inputs: [InputState] = (0..<4).map { _ in InputState() }
     /// Canonical output state. AppDelegate's menu/shortcut/OS-mirror access
     /// and the control window both read and write these same MonitorStates.
@@ -51,13 +63,12 @@ final class DeviceState {
 }
 
 extension DeviceState {
-    /// Merge only properties actually present and valid in a tree node.
-    /// Missing nodes/properties and corrupt values retain last-known state.
-    static func mergedInputState(_ current: InputState, tree: [String: Any], index: Int) -> InputState {
+    /// Merge one already-indexed input node. Missing nodes/properties and
+    /// corrupt values retain last-known state.
+    private static func mergeInputNode(_ current: InputState,
+                                       node: [String: Any]?) -> InputState {
         var merged = current
-        guard let node = TreeDomain.findNode(in: tree, type: "hwin\(index)") else {
-            return merged
-        }
+        guard let node else { return merged }
         if let name = (node["props"] as? [String: Any])?["name"] as? String {
             merged.name = name
         }
@@ -85,49 +96,167 @@ extension DeviceState {
         return merged
     }
 
-    /// Output tree values use the attenuating fader domain. Invalid gains and
-    /// non-0/1 flags are ignored rather than replacing known state.
-    static func mergedMonitorState(_ current: MonitorState, tree: [String: Any], output: Int) -> MonitorState {
+    static func mergedInputState(_ current: InputState, tree: [String: Any], index: Int) -> InputState {
+        mergeInputNode(current, node: TreeDomain.findNode(in: tree, type: "hwin\(index)"))
+    }
+
+    /// Merge one already-indexed output node and return its live gain from
+    /// the same decode, avoiding a second property lookup/traversal.
+    private static func mergeMonitorNode(_ current: MonitorState,
+                                         node: [String: Any]?) -> (
+        state: MonitorState, liveGain: Double?
+    ) {
         var merged = current
-        guard (0..<2).contains(output),
-              let node = TreeDomain.findNode(in: tree, type: "hwout\(output)") else {
-            return merged
-        }
+        var liveGain: Double?
+        guard let node else { return (merged, liveGain) }
         if let gain = TreeDomain.doubleProp(node, "gain"), GainDomain.isValidDB(gain) {
             merged.gain = gain
+            liveGain = gain
         }
         if let value = TreeDomain.boolProp(node, "mute") { merged.mute = value }
         if let value = TreeDomain.boolProp(node, "dim") { merged.dim = value }
         if let value = TreeDomain.boolProp(node, "sum") { merged.sum = value }
-        return merged
+        return (merged, liveGain)
+    }
+
+    static func mergedMonitorState(_ current: MonitorState, tree: [String: Any], output: Int) -> MonitorState {
+        guard (0..<2).contains(output) else { return current }
+        return mergeMonitorNode(current,
+                                node: TreeDomain.findNode(in: tree, type: "hwout\(output)")).state
     }
 
     /// Pure tree-application path shared by the state store, window wrapper,
-    /// and hardware-free regression tests. The returned gains describe this
-    /// tree only; nil means that live gain was missing/invalid, not that
-    /// last-known state was erased.
+    /// and hardware-free regression tests. One walk indexes every needed
+    /// input/output node; the same nodes and gain decode feed both merging
+    /// and the returned live-gain status.
     static func mergedTreeStates(_ tree: [String: Any],
                                  currentInputs: [InputState],
                                  currentMonitors: [MonitorState]) -> (
         inputs: [InputState], monitors: [MonitorState],
         mainGain: Double?, headphonesGain: Double?
     ) {
+        var types = Set<String>()
+        for i in 0..<min(4, currentInputs.count) { types.insert("hwin\(i)") }
+        for output in 0..<min(2, currentMonitors.count) { types.insert("hwout\(output)") }
+        let nodes = TreeDomain.nodes(in: tree, types: types)
+
         var nextInputs = currentInputs
-        var nextMonitors = currentMonitors
         for i in 0..<min(4, currentInputs.count) {
-            nextInputs[i] = mergedInputState(currentInputs[i], tree: tree, index: i)
+            nextInputs[i] = mergeInputNode(currentInputs[i], node: nodes["hwin\(i)"])
         }
+        var nextMonitors = currentMonitors
         var mainGain: Double?
         var headphonesGain: Double?
         for output in 0..<min(2, currentMonitors.count) {
-            nextMonitors[output] = mergedMonitorState(currentMonitors[output], tree: tree, output: output)
-            if let node = TreeDomain.findNode(in: tree, type: "hwout\(output)"),
-               let gain = TreeDomain.doubleProp(node, "gain"),
-               GainDomain.isValidDB(gain) {
+            let merged = mergeMonitorNode(currentMonitors[output], node: nodes["hwout\(output)"])
+            nextMonitors[output] = merged.state
+            if let gain = merged.liveGain {
                 if output == 0 { mainGain = gain } else { headphonesGain = gain }
             }
         }
         return (nextInputs, nextMonitors, mainGain, headphonesGain)
+    }
+
+    /// Decode and reduce one SetProperty event without touching the store.
+    /// Input updates can be suppressed during Learn mode; output updates and
+    /// the app-scoped talkback value still follow the existing stream path.
+    static func reduceSetProperty(_ event: GlueClient.SetPropertyEvent,
+                                  currentInputs: [InputState],
+                                  currentMonitors: [MonitorState],
+                                  table: PathIds.DeviceTable,
+                                  groupIDs: [[UInt8]],
+                                  updateInputs: Bool = true) -> SetPropertyReduction {
+        var nextInputs = currentInputs
+        var nextMonitors = currentMonitors
+        var gainOutput: OutputTarget?
+        var gain: Double?
+        var talkbackOn: Bool?
+        let boolValue = event.boolValue
+
+        if updateInputs {
+            // Ganging echoes use the same serial-derived ids as the window's
+            // link controls, but the state commit happens only here.
+            if event.tag == 3, let index = groupIDs.firstIndex(of: event.id),
+               index < nextInputs.count, let value = boolValue {
+                nextInputs[index].group = value
+            }
+            for i in 0..<min(4, nextInputs.count) {
+                if event.tag == 1, let id = table.hwinRefLevel[i], id == event.id,
+                   let raw = GlueProtocol.int32(from: event.value),
+                   let mode = InputMode(rawValue: Int(raw)) {
+                    nextInputs[i].refLevel = mode
+                }
+                if event.tag == 4, let id = table.hwinMicGain[i], id == event.id,
+                   let value = GlueProtocol.double(from: event.value),
+                   GainDomain.isValidInputGain(value) {
+                    nextInputs[i].micGain = value
+                }
+                if event.tag == 4, let id = table.hwinInstGain[i], id == event.id,
+                   let value = GlueProtocol.double(from: event.value),
+                   GainDomain.isValidInputGain(value) {
+                    nextInputs[i].instGain = value
+                }
+                if event.tag == 3, let id = table.hwinPhantom[i], id == event.id,
+                   let value = boolValue {
+                    nextInputs[i].phantom = value
+                }
+                if event.tag == 3, let id = table.hwinSoftLimit[i], id == event.id,
+                   let value = boolValue {
+                    nextInputs[i].softLimit = value
+                }
+                if event.tag == 3, let id = table.hwinPolarity[i], id == event.id,
+                   let value = boolValue {
+                    nextInputs[i].polarity = value
+                }
+            }
+        }
+
+        for output in 0..<min(2, nextMonitors.count) {
+            let gainID = output == 0 ? table.hwout0Gain : table.hwout1Gain
+            if event.tag == 4, gainID == event.id,
+               let value = GlueProtocol.double(from: event.value),
+               GainDomain.isValidDB(value) {
+                nextMonitors[output].gain = value
+                gainOutput = output == 0 ? .mainOut : .headphones
+                gain = value
+            }
+            let muteID = output == 0 ? table.hwout0Mute : table.hwout1Mute
+            if event.tag == 3, muteID == event.id, let value = boolValue {
+                nextMonitors[output].mute = value
+            }
+            let dimID: [UInt8]? = output == 0 ? table.hwout0Dim : table.hwout1Dim
+            if event.tag == 3, let id = dimID, id == event.id, let value = boolValue {
+                nextMonitors[output].dim = value
+            }
+            let sumID: [UInt8]? = output == 0 ? table.hwout0Sum : table.hwout1Sum
+            if event.tag == 3, let id = sumID, id == event.id, let value = boolValue {
+                nextMonitors[output].sum = value
+            }
+        }
+
+        if event.tag == 3, event.id == PathIds.talkbackOn, let value = boolValue {
+            talkbackOn = value
+        }
+        return SetPropertyReduction(
+            inputs: nextInputs, monitors: nextMonitors,
+            changed: nextInputs != currentInputs || nextMonitors != currentMonitors,
+            gainOutput: gainOutput, gain: gain, talkbackOn: talkbackOn)
+    }
+
+    /// Main-thread-confined canonical event application. One logical event
+    /// produces at most one store notification, regardless of how many fields
+    /// the event addresses.
+    @discardableResult
+    func applySetProperty(_ event: GlueClient.SetPropertyEvent,
+                          updateInputs: Bool = true) -> SetPropertyReduction {
+        let groupIDs = (0..<4).map { PathIds.dev("hwin/hwin\($0)/group") ?? [] }
+        let reduction = Self.reduceSetProperty(
+            event, currentInputs: inputs, currentMonitors: monitors,
+            table: PathIds.active, groupIDs: groupIDs, updateInputs: updateInputs)
+        if reduction.changed {
+            update(inputs: reduction.inputs, monitors: reduction.monitors)
+        }
+        return reduction
     }
 
     /// Main-thread-confined canonical tree application. The composition root

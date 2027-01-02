@@ -1,9 +1,16 @@
 import Foundation
+import AppKit
 
 // Focused, hardware-free regression tests for the protocol and state
 // primitives used by Quartet Buddy. Run with Tests/run.sh.
 func expect(_ condition: Bool, _ message: String) {
     if !condition { fatalError(message) }
+}
+
+final class MixedStateTestTarget: NSObject {
+    @objc func toggle(_ sender: NSButton) {}
+    @objc func link(_ sender: NSButton) {}
+    @objc func mute(_ sender: NSButton) {}
 }
 
 func readFixture(_ directory: String, _ name: String) throws -> Data {
@@ -14,6 +21,34 @@ func joined(_ pieces: [Data]) -> Data {
     var result = Data()
     for piece in pieces { result.append(piece) }
     return result
+}
+
+func doubleData(_ value: Double) -> Data {
+    var data = Data()
+    withUnsafeBytes(of: value.bitPattern) { data.append(contentsOf: $0) }
+    return data
+}
+
+func int32Data(_ value: Int32) -> Data {
+    var data = Data()
+    withUnsafeBytes(of: value) { data.append(contentsOf: $0) }
+    return data
+}
+
+/// Feed a stream using GlueClient's contract: each new chunk is appended to
+/// the parser's retained buffer before the next parseAvailable call.
+func feedParserChunks(_ chunks: [Data], using parser: GlueFrameParser) -> (
+    frames: [Data], remaining: Data
+) {
+    var buffered = Data()
+    var frames: [Data] = []
+    for chunk in chunks {
+        buffered.append(chunk)
+        let result = parser.parseAvailable(buffered)
+        frames.append(contentsOf: result.frames)
+        buffered = result.remaining
+    }
+    return (frames, buffered)
 }
 
 let directory = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "/tmp"
@@ -168,6 +203,37 @@ do {
     expect(largePartialResult.remaining == largePartial,
            "valid large partial frame was discarded")
 
+    // A successor delivered after a partial candidate must survive arbitrary
+    // fragmentation, including a successor split across two stream reads.
+    let fragmentedStream = joined([largePartial, parserFrame])
+    let oneShotFragmented = GlueFrameParser.parse(fragmentedStream)
+    expect(oneShotFragmented.frames == [parserPayload],
+           "one-shot parsing lost the successor after a partial candidate")
+    expect(oneShotFragmented.remaining.isEmpty,
+           "one-shot parsing retained the consumed successor")
+    let splitSuccessorParser = GlueFrameParser()
+    let splitSuccessorFirst = splitSuccessorParser.parseAvailable(
+        joined([largePartial, Data(parserFrame.prefix(10))]))
+    expect(splitSuccessorFirst.frames.isEmpty,
+           "incomplete successor was emitted prematurely")
+    let splitSuccessorSecond = splitSuccessorParser.parseAvailable(
+        joined([splitSuccessorFirst.remaining, Data(parserFrame.dropFirst(10))]))
+    expect(splitSuccessorSecond.frames == [parserPayload],
+           "split successor was skipped after a partial candidate")
+    expect(splitSuccessorSecond.remaining.isEmpty,
+           "split successor left consumed bytes retained")
+    for chunkSize in [1, 7, 8] {
+        let chunks = stride(from: 0, to: fragmentedStream.count, by: chunkSize).map {
+            Data(fragmentedStream.prefix(min($0 + chunkSize, fragmentedStream.count))
+                .dropFirst($0))
+        }
+        let fragmented = feedParserChunks(chunks, using: GlueFrameParser())
+        expect(fragmented.frames == [parserPayload],
+               "fragmented stream lost the successor at chunk size \(chunkSize)")
+        expect(fragmented.remaining.isEmpty,
+               "fragmented stream retained consumed bytes at chunk size \(chunkSize)")
+    }
+
     // A valid partial frame with a successor beyond the old 64 KiB scan window
     // must not pin the parser forever. Both one-shot and incremental callers
     // must reach that successor without discarding the legitimate partial
@@ -203,6 +269,22 @@ do {
     expect(secondIncremental.frames == [parserPayload],
            "incremental resynchronization did not reach the distant successor")
 
+    // Split the successor itself after the distant/partial candidate and the
+    // large garbage region, not merely the bytes before that successor.
+    let successorSplitAt = distantStream.count - (parserFrame.count - 10)
+    let successorSplitParser = GlueFrameParser()
+    let successorSplitFirst = successorSplitParser.parseAvailable(
+        Data(distantStream.prefix(successorSplitAt)))
+    expect(successorSplitFirst.frames.isEmpty,
+           "distant incomplete successor was emitted prematurely")
+    let successorSplitSecond = successorSplitParser.parseAvailable(
+        joined([successorSplitFirst.remaining,
+                Data(distantStream.dropFirst(successorSplitAt))]))
+    expect(successorSplitSecond.frames == [parserPayload],
+           "distant split successor was skipped after resynchronization")
+    expect(successorSplitSecond.remaining.isEmpty,
+           "distant split successor left consumed bytes retained")
+
     // Direct-input mode/register mappings are pure and hardware-independent.
     expect(DirectUSBClient.gainRegister(forAppMode: 1) == 0x34, "Mic gain register")
     expect(DirectUSBClient.gainRegister(forAppMode: 4) == 0x3e, "Instrument gain register")
@@ -224,6 +306,10 @@ do {
     expect(DirectUSBClient.gainByte(for: -1e300) == 0, "huge negative gain did not clamp safely")
     expect(DirectUSBClient.gainByte(for: .nan) == nil, "NaN gain accepted")
     expect(DirectUSBClient.gainByte(for: .infinity) == nil, "infinite gain accepted")
+    let usbSnapshots = DirectUSBClient()
+    expect(!usbSnapshots.opened && !usbSnapshots.hasSession &&
+           !usbSnapshots.healthy && !usbSnapshots.dead && usbSnapshots.lastError.isEmpty,
+           "new direct-USB client did not expose a clean synchronized snapshot")
 
     // Direct readback is mode-aware and range-checked without hardware.
     var instrument = InputState()
@@ -253,12 +339,82 @@ do {
     expect(GainDomain.outputGain(fromByte: 255) == nil, "output gain sentinel accepted")
     expect(GainDomain.outputGain(fromByte: 64) == -64, "valid output gain endpoint rejected")
     expect(GainDomain.outputGain(fromByte: 0) == 0, "known zero output gain became unknown")
+    expect(GainDomain.lineOutRefLevel(fromByte: 0) == 2,
+           "line-out +4 dBu byte was not decoded")
+    expect(GainDomain.lineOutRefLevel(fromByte: 1) == 3,
+           "line-out −10 dBV byte was not decoded")
+    expect(GainDomain.lineOutRefLevel(fromByte: 2) == nil &&
+           GainDomain.lineOutRefLevel(fromByte: 255) == nil,
+           "unknown line-out byte became a plausible level")
+    expect(GainDomain.hardwareTrim(fromByte: 0) == 0,
+           "zero hardware trim became unknown")
+    expect(GainDomain.hardwareTrim(fromByte: 100) == -10,
+           "hardware trim lower endpoint was rejected")
+    expect(GainDomain.hardwareTrim(fromByte: 101) == nil &&
+           GainDomain.hardwareTrim(fromByte: 255) == nil,
+           "out-of-range hardware trim byte became a plausible value")
     let boolEvent = GlueClient.SetPropertyEvent(id: [], tag: 3, value: Data([1]))
     expect(boolEvent.boolValue == true, "valid Glue boolean event rejected")
     expect(GlueClient.SetPropertyEvent(id: [], tag: 3, value: Data([2])).boolValue == nil,
            "invalid Glue boolean event became false")
     expect(GlueClient.SetPropertyEvent(id: [], tag: 3, value: Data([1, 0])).boolValue == nil,
            "multi-byte Glue boolean event became known")
+
+    // One canonical SetProperty reducer owns decoding, state commits, and
+    // side-effect metadata; invalid values never invent a reading.
+    var eventTable = PathIds.defaultTable
+    eventTable.hwinRefLevel[0] = [1, 2, 3, 4]
+    let reducerInputs = [InputState()]
+    let reducerMonitors = [MonitorState(), MonitorState()]
+    let gainEvent = GlueClient.SetPropertyEvent(
+        id: eventTable.hwout0Gain, tag: 4, value: doubleData(-12))
+    let reducedGain = DeviceState.reduceSetProperty(
+        gainEvent, currentInputs: reducerInputs, currentMonitors: reducerMonitors,
+        table: eventTable, groupIDs: [])
+    expect(reducedGain.monitors[0].gain == -12 && reducedGain.changed,
+           "canonical gain event did not commit the output state")
+    expect(reducedGain.gainOutput == .mainOut && reducedGain.gain == -12,
+           "canonical gain event lost its side-effect metadata")
+    let invalidGain = DeviceState.reduceSetProperty(
+        GlueClient.SetPropertyEvent(id: eventTable.hwout0Gain, tag: 4, value: doubleData(99)),
+        currentInputs: reducerInputs, currentMonitors: reducerMonitors,
+        table: eventTable, groupIDs: [])
+    expect(!invalidGain.changed && invalidGain.gainOutput == nil,
+           "invalid canonical gain event changed state")
+    let modeEvent = GlueClient.SetPropertyEvent(
+        id: eventTable.hwinRefLevel[0]!, tag: 1, value: int32Data(4))
+    let reducedMode = DeviceState.reduceSetProperty(
+        modeEvent, currentInputs: reducerInputs, currentMonitors: reducerMonitors,
+        table: eventTable, groupIDs: [])
+    expect(reducedMode.inputs[0].refLevel == .instrument,
+           "canonical input mode event was not decoded")
+    let learnMode = DeviceState.reduceSetProperty(
+        modeEvent, currentInputs: reducerInputs, currentMonitors: reducerMonitors,
+        table: eventTable, groupIDs: [], updateInputs: false)
+    expect(learnMode.inputs[0].refLevel == nil && !learnMode.changed,
+           "Learn-mode input suppression changed canonical input state")
+    let groupID: [UInt8] = [9, 8, 7, 6]
+    let reducedGroup = DeviceState.reduceSetProperty(
+        GlueClient.SetPropertyEvent(id: groupID, tag: 3, value: Data([1])),
+        currentInputs: reducerInputs, currentMonitors: reducerMonitors,
+        table: eventTable, groupIDs: [groupID, [], [], []])
+    expect(reducedGroup.inputs[0].group == true,
+           "canonical ganging echo was not applied")
+    let reducedTalkback = DeviceState.reduceSetProperty(
+        GlueClient.SetPropertyEvent(id: PathIds.talkbackOn, tag: 3, value: Data([1])),
+        currentInputs: reducerInputs, currentMonitors: reducerMonitors,
+        table: eventTable, groupIDs: [])
+    expect(reducedTalkback.talkbackOn == true,
+           "canonical talkback event lost its side effect")
+    let eventState = DeviceState()
+    var eventNotifications = 0
+    eventState.onChange = { eventNotifications += 1 }
+    _ = eventState.applySetProperty(gainEvent)
+    expect(eventState.monitors[0].gain == -12 && eventNotifications == 1,
+           "canonical event application did not commit and notify exactly once")
+    _ = eventState.applySetProperty(gainEvent)
+    expect(eventNotifications == 1, "unchanged canonical event notified again")
+
     var flagState = InputState()
     flagState.phantom = true
     expect(!flagState.applyDirectRead(0x15, 2) && flagState.phantom == true,
@@ -335,6 +491,36 @@ do {
     expect(QuartetControlController.pairGroupWriteTarget(nil, false) == nil,
            "unknown pair invented a write target")
 
+    // AppKit must retain unknown/mixed presentation instead of coercing it ON.
+    let unknownCheckbox = SettingsWindowController.makeTouchscreenCheckbox(
+        title: "Unknown", target: nil, action: nil)
+    unknownCheckbox.state = SettingsWindowController.touchscreenCheckboxState(nil)
+    expect(unknownCheckbox.allowsMixedState,
+           "touchscreen checkbox cannot represent mixed state")
+    expect(unknownCheckbox.state == .mixed,
+           "unknown touchscreen checkbox was coerced to ON")
+    expect(SettingsWindowController.touchscreenCheckboxState(true) == .on &&
+           SettingsWindowController.touchscreenCheckboxState(false) == .off,
+           "known touchscreen state mapping changed")
+    let mixedTarget = MixedStateTestTarget()
+    let mixedButtons: [NSButton] = [
+        FunctionToggle(title: "M", tag: 0, accent: .gray,
+                       target: mixedTarget, action: #selector(MixedStateTestTarget.toggle(_:))),
+        LinkPairButton(pair: 0, target: mixedTarget, action: #selector(MixedStateTestTarget.link(_:))),
+        MuteAllIconButton(tag: 0, accent: .gray,
+                          target: mixedTarget, action: #selector(MixedStateTestTarget.mute(_:)))
+    ]
+    for button in mixedButtons {
+        button.state = .mixed
+        expect(button.allowsMixedState,
+               "custom toggle cannot represent mixed state")
+        expect(button.state == .mixed,
+               "custom toggle mixed state was coerced to ON")
+    }
+    let mixedLink = mixedButtons[1] as! LinkPairButton
+    expect(mixedLink.toolTip == "Link inputs 1 and 2.",
+           "mixed link pair was presented as linked")
+
     // Toggle tooltips are recomputed from their base, so old reasons clear.
     expect(QuartetControlController.baseToggleToolTip(
         "Mute\n— state unknown\n— device unavailable") == "Mute",
@@ -368,23 +554,23 @@ do {
         "fractionalString": "1.5", "oneDouble": 1.0, "zeroDouble": 0.0,
         "fractional": 1.5, "int32One": Int32(1), "int64Zero": Int64(0)
     ]
-    expect(GlueClient.intProp(["props": props], "zero") == 0, "zero became unknown")
-    expect(GlueClient.intProp(["props": props], "false") == 0, "false became unknown")
-    expect(GlueClient.intProp(["props": props], "string") == 2, "numeric string parsing")
-    expect(GlueClient.boolIn(props, "false") == false, "false tree boolean became unknown")
-    expect(GlueClient.boolIn(props, "oneString") == true, "numeric string boolean rejected")
-    expect(GlueClient.boolIn(props, "fractionalString") == nil,
+    expect(TreeDomain.intProp(["props": props], "zero") == 0, "zero became unknown")
+    expect(TreeDomain.intProp(["props": props], "false") == 0, "false became unknown")
+    expect(TreeDomain.intProp(["props": props], "string") == 2, "numeric string parsing")
+    expect(TreeDomain.boolIn(props, "false") == false, "false tree boolean became unknown")
+    expect(TreeDomain.boolIn(props, "oneString") == true, "numeric string boolean rejected")
+    expect(TreeDomain.boolIn(props, "fractionalString") == nil,
            "fractional numeric string became a boolean")
-    expect(GlueClient.boolIn(props, "oneDouble") == true, "exact double one rejected")
-    expect(GlueClient.boolIn(props, "zeroDouble") == false, "exact double zero rejected")
-    expect(GlueClient.boolIn(props, "int32One") == true, "Int32 boolean one rejected")
-    expect(GlueClient.boolIn(props, "int64Zero") == false, "Int64 boolean zero rejected")
-    expect(GlueClient.boolIn(props, "fractional") == nil,
+    expect(TreeDomain.boolIn(props, "oneDouble") == true, "exact double one rejected")
+    expect(TreeDomain.boolIn(props, "zeroDouble") == false, "exact double zero rejected")
+    expect(TreeDomain.boolIn(props, "int32One") == true, "Int32 boolean one rejected")
+    expect(TreeDomain.boolIn(props, "int64Zero") == false, "Int64 boolean zero rejected")
+    expect(TreeDomain.boolIn(props, "fractional") == nil,
            "fractional tree boolean was truncated to true")
-    expect(GlueClient.boolIn(props, "string") == nil, "invalid tree boolean became false")
-    expect(GlueClient.boolIn(props, "missing") == nil, "missing tree boolean became a value")
-    expect(GlueClient.intProp(["props": props], "missing") == nil, "missing property became a value")
-    expect(GlueClient.doubleProp(["props": props], "missing") == nil, "missing double became a value")
+    expect(TreeDomain.boolIn(props, "string") == nil, "invalid tree boolean became false")
+    expect(TreeDomain.boolIn(props, "missing") == nil, "missing tree boolean became a value")
+    expect(TreeDomain.intProp(["props": props], "missing") == nil, "missing property became a value")
+    expect(TreeDomain.doubleProp(["props": props], "missing") == nil, "missing double became a value")
     expect(GainDomain.isValidDB(-64) && GainDomain.isValidDB(0), "valid fader endpoints rejected")
     expect(!GainDomain.isValidDB(.nan), "NaN fader accepted")
     expect(!GainDomain.isValidDB(-255), "driver sentinel accepted")

@@ -293,39 +293,3 @@ final class GlueClient: NSObject, StreamDelegate {
         }
     }
 }
-
-// MARK: - Tree helpers
-
-/// Compatibility wrappers for the pure tree rules in `TreeDomain`. Keeping
-/// these names avoids changing existing callers while ensuring there is only
-/// one traversal/property-decoding implementation.
-extension GlueClient {
-
-    static func findNode(in node: [String: Any], type: String) -> [String: Any]? {
-        TreeDomain.findNode(in: node, type: type)
-    }
-
-    static func quartetSerial(in node: [String: Any]) -> String? {
-        TreeDomain.quartetSerial(in: node)
-    }
-
-    static func doubleProp(_ node: [String: Any]?, _ name: String) -> Double? {
-        TreeDomain.doubleProp(node, name)
-    }
-
-    static func intProp(_ node: [String: Any]?, _ name: String) -> Int? {
-        TreeDomain.intProp(node, name)
-    }
-
-    static func boolProp(_ node: [String: Any]?, _ name: String) -> Bool? {
-        TreeDomain.boolProp(node, name)
-    }
-
-    static func boolIn(_ props: [String: Any], _ name: String) -> Bool? {
-        TreeDomain.boolIn(props, name)
-    }
-
-    static func intIn(_ props: [String: Any], _ name: String) -> Int? {
-        TreeDomain.intIn(props, name)
-    }
-}

@@ -25,15 +25,28 @@ import IOKit
 ///   fails with "Another client likely has exclusive access".
 final class DirectUSBClient {
 
+    /// Mutable session state is confined to `queue`. Public properties are
+    /// read-only synchronized snapshots, so callers never race a String write
+    /// or observe a half-open/half-closed device.
+    private var _lastError = ""
+    private var _device: IOUSBHostDevice?
+    private var _opened = false
+    private var _dead = false
+    private var _healthy = false
+    private let queue = DispatchQueue(label: "quartetbuddy.directusb")
+
+    private func onQueue<T>(_ body: () -> T) -> T {
+        queue.sync { body() }
+    }
+
     /// The last error, for the UI/logging.
-    private(set) var lastError: String = ""
+    var lastError: String { onQueue { _lastError } }
 
     /// The device session, created in open().
-    private var device: IOUSBHostDevice?
     /// True while a direct session owns the device (the app's offline mode).
-    var hasSession: Bool { device != nil }
-    private let queue = DispatchQueue(label: "quartetbuddy.directusb")
-    private(set) var opened = false
+    var hasSession: Bool { onQueue { _device != nil } }
+
+    var opened: Bool { onQueue { _opened } }
 
     /// Nov 26 THE POWER-ON STALE HANDLE: a session opened while the Quartet
     /// is still BOOTING (it enumerates seconds before its firmware is up)
@@ -44,35 +57,45 @@ final class DirectUSBClient {
     /// The client classifies that failure and fires this ONCE per session;
     /// the AppDelegate closes + reopens on it (the reopen's mirror re-read
     /// re-pins the macOS slider to the card's REAL level).
-    var onSessionDead: (() -> Void)?
+    private var _onSessionDead: (() -> Void)?
+    var onSessionDead: (() -> Void)? {
+        get { onQueue { _onSessionDead } }
+        set { onQueue { _onSessionDead = newValue } }
+    }
     /// True after a death-classified failure fired on THIS session (a fresh
     /// open() resets it). The AppDelegate's sync chain checks it so the
     /// mirror's retry steps never fight the recovery step for the schedule.
-    private(set) var dead = false
+    var dead: Bool { onQueue { _dead } }
     /// TRUTHFUL AVAILABILITY (Nov 26): a session that is merely OPEN says
     /// nothing — during the power-on boot window the handle opens fine and
     /// then every transfer fails. healthy flips true on the FIRST successful
     /// transfer and false on a death-classified failure. The menubar icon,
     /// the menu state line and the control window's connected state all gate
     /// on this, so the app only claims "connected" when the card answers.
-    private(set) var healthy = false
+    var healthy: Bool { onQueue { _healthy } }
 
-    /// EVERY control transfer funnels through this serial queue. Concurrent
-    /// __send calls on one IOUSBHostDevice race the device object
-    /// (EXC_BAD_ACCESS — the Nov 7 sweep crash): the window's sweep reads
-    /// arrive on a global queue while the main thread reads and writes.
-    /// Sync dispatch — every caller needs the result — so a call only waits
-    /// when a transfer is already in flight (~10 ms each).
+    /// EVERY control transfer and all mutable session state funnel through
+    /// this serial queue. `withDevice` snapshots and uses the device inside
+    /// the same queue, so close()/destroy cannot race an in-flight __send.
+    /// Sync dispatch gives every caller the actual transfer result.
     private func sendSync(_ dev: IOUSBHostDevice, _ req: IOUSBDeviceRequest,
                           data: NSMutableData, timeout: Double) throws {
         do {
-            try queue.sync {
-                try dev.__send(req, data: data, bytesTransferred: nil, completionTimeout: timeout)
-            }
-            healthy = true   // the card actually answered — it is usable
+            try dev.__send(req, data: data, bytesTransferred: nil, completionTimeout: timeout)
+            _healthy = true   // the card actually answered — it is usable
         } catch {
             noteDead(error as NSError)   // a dead handle announces itself here
             throw error
+        }
+    }
+
+    /// Execute a complete device operation on the one ownership queue. The
+    /// fallback is returned when no session exists; the body never touches
+    /// session state outside this queue.
+    private func withDevice<T>(_ fallback: T, _ body: (IOUSBHostDevice) -> T) -> T {
+        onQueue {
+            guard let dev = _device else { return fallback }
+            return body(dev)
         }
     }
 
@@ -94,9 +117,9 @@ final class DirectUSBClient {
     /// return nil, writes log theirs — BOTH call this so the recovery sees
     /// the death through whichever path touched the handle first).
     private func noteDead(_ error: NSError) {
-        healthy = false
-        guard classifiesDeadSession(error), !dead else { return }
-        dead = true
+        _healthy = false
+        guard classifiesDeadSession(error), !_dead else { return }
+        _dead = true
         QBLog.log("directUSB: session DEAD (\(error.localizedDescription)) — recovery requested")
         DispatchQueue.main.async { [weak self] in self?.onSessionDead?() }
     }
@@ -107,50 +130,57 @@ final class DirectUSBClient {
     /// the device is absent, or the open is refused/already-held.
     @discardableResult
     func open() -> Bool {
-        close()
-        dead = false        // a fresh session re-arms the death detector
-        healthy = false     // …and is UNPROVEN until its first transfer lands
-        guard let dict = IOServiceMatching("IOUSBHostDevice") else { return false }
-        var iterator: io_iterator_t = 0
-        let kr = IOServiceGetMatchingServices(kIOMainPortDefault, dict, &iterator)
-        guard kr == KERN_SUCCESS else { return false }
-        defer { IOObjectRelease(iterator) }
+        onQueue {
+            closeOnQueue()
+            _dead = false        // a fresh session re-arms the death detector
+            _healthy = false     // …and is UNPROVEN until its first transfer lands
+            guard let dict = IOServiceMatching("IOUSBHostDevice") else { return false }
+            var iterator: io_iterator_t = 0
+            let kr = IOServiceGetMatchingServices(kIOMainPortDefault, dict, &iterator)
+            guard kr == KERN_SUCCESS else { return false }
+            defer { IOObjectRelease(iterator) }
 
-        var found: io_service_t = 0
-        repeat {
-            let s = IOIteratorNext(iterator)
-            if s == 0 { break }
-            var name = ""
-            var prop: Unmanaged<CFMutableDictionary>?
-            if IORegistryEntryCreateCFProperties(s, &prop, kCFAllocatorDefault, 0) == KERN_SUCCESS,
-               let props = prop?.takeRetainedValue() as? [String: Any] {
-                name = props["USB Product Name"] as? String ?? ""
+            var found: io_service_t = 0
+            repeat {
+                let s = IOIteratorNext(iterator)
+                if s == 0 { break }
+                var name = ""
+                var prop: Unmanaged<CFMutableDictionary>?
+                if IORegistryEntryCreateCFProperties(s, &prop, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+                   let props = prop?.takeRetainedValue() as? [String: Any] {
+                    name = props["USB Product Name"] as? String ?? ""
+                }
+                if name == "Quartet" { found = s; break }
+                IOObjectRelease(s)
+            } while true
+            guard found != 0 else {
+                _lastError = "Quartet not present"
+                return false
             }
-            if name == "Quartet" { found = s; break }
-            IOObjectRelease(s)
-        } while true
-        guard found != 0 else {
-            lastError = "Quartet not present"
-            return false
-        }
-        defer { IOObjectRelease(found) }
+            defer { IOObjectRelease(found) }
 
-        do {
-            device = try IOUSBHostDevice(__ioService: found, options: [], queue: queue)
-        } catch {
-            lastError = "IOUSBHostDevice: \(error.localizedDescription)"
-            QBLog.log("directUSB: \(lastError)")
-            return false
+            do {
+                _device = try IOUSBHostDevice(__ioService: found, options: [], queue: queue)
+            } catch {
+                _lastError = "IOUSBHostDevice: \(error.localizedDescription)"
+                QBLog.log("directUSB: \(_lastError)")
+                return false
+            }
+            _opened = true
+            QBLog.log("directUSB: session open")
+            return true
         }
-        opened = true
-        QBLog.log("directUSB: session open")
-        return true
+    }
+
+    private func closeOnQueue() {
+        _device?.destroy()
+        _device = nil
+        _opened = false
+        _healthy = false
     }
 
     func close() {
-        device?.destroy()
-        device = nil
-        opened = false
+        onQueue { closeOnQueue() }
     }
 
     /// Nov 26 THE WEDGE SELF-HEAL. The card's control plane can go
@@ -165,15 +195,17 @@ final class DirectUSBClient {
     /// fire it only in the boot-phase wedge (or explicitly from the menu).
     @discardableResult
     func resetDevice() -> Bool {
-        guard let dev = device else {
-            QBLog.log("directUSB: device RESET skipped — no session")
-            return false
-        }
-        QBLog.log("directUSB: device RESET requested — the card will re-enumerate (audio drops briefly)")
-        do { try dev.reset(); return true }
-        catch {
-            QBLog.log("directUSB: device RESET failed: \(error.localizedDescription)")
-            return false
+        onQueue {
+            guard let dev = _device else {
+                QBLog.log("directUSB: device RESET skipped — no session")
+                return false
+            }
+            QBLog.log("directUSB: device RESET requested — the card will re-enumerate (audio drops briefly)")
+            do { try dev.reset(); return true }
+            catch {
+                QBLog.log("directUSB: device RESET failed: \(error.localizedDescription)")
+                return false
+            }
         }
     }
 
@@ -183,60 +215,63 @@ final class DirectUSBClient {
     /// ~6 s apart; we mirror that so the blink terminates.
     @discardableResult
     func identify(on: Bool) -> Bool {
-        guard let dev = device else { return false }
-        var req = IOUSBDeviceRequest()
-        req.bmRequestType = 0x40
-        req.bRequest = 0xB6
-        req.wLength = 1
-        let d = NSMutableData(bytes: [on ? UInt8(1) : UInt8(0)], length: 1)
-        do {
-            try sendSync(dev, req, data: d, timeout: 0.5)
-            return true
-        } catch {
-            lastError = "identify: \(error.localizedDescription)"
-            QBLog.log("directUSB: \(lastError)")
-            return false
+        withDevice(false) { dev in
+            var req = IOUSBDeviceRequest()
+            req.bmRequestType = 0x40
+            req.bRequest = 0xB6
+            req.wLength = 1
+            let d = NSMutableData(bytes: [on ? UInt8(1) : UInt8(0)], length: 1)
+            do {
+                try sendSync(dev, req, data: d, timeout: 0.5)
+                return true
+            } catch {
+                _lastError = "identify: \(error.localizedDescription)"
+                QBLog.log("directUSB: \(_lastError)")
+                return false
+            }
         }
     }
 
     /// An output's gain in whole dB (negative = attenuation), 1 byte = |dB|.
     @discardableResult
     func setGain(channel: UInt16, minusDB: Int) -> Bool {
-        guard let dev = device else { return false }
-        var req = IOUSBDeviceRequest()
-        req.bmRequestType = 0x40
-        req.bRequest = 0x33
-        req.wIndex = channel
-        req.wLength = 1
-        let clamped = Swift.max(0, Swift.min(255, abs(minusDB)))
-        let d = NSMutableData(bytes: [UInt8(clamped)], length: 1)
-        do {
-            try sendSync(dev, req, data: d, timeout: 0.5)
-            return true
-        } catch {
-            lastError = "gain: \(error.localizedDescription)"
-            QBLog.log("directUSB: \(lastError)")
-            return false
+        withDevice(false) { dev in
+            var req = IOUSBDeviceRequest()
+            req.bmRequestType = 0x40
+            req.bRequest = 0x33
+            req.wIndex = channel
+            req.wLength = 1
+            let clamped = Swift.max(0, Swift.min(255, abs(minusDB)))
+            let d = NSMutableData(bytes: [UInt8(clamped)], length: 1)
+            do {
+                try sendSync(dev, req, data: d, timeout: 0.5)
+                return true
+            } catch {
+                _lastError = "gain: \(error.localizedDescription)"
+                QBLog.log("directUSB: \(_lastError)")
+                return false
+            }
         }
     }
 
     /// An output's mute.
     @discardableResult
     func setMute(channel: UInt16, on: Bool) -> Bool {
-        guard let dev = device else { return false }
-        var req = IOUSBDeviceRequest()
-        req.bmRequestType = 0x40
-        req.bRequest = 0x35
-        req.wIndex = channel
-        req.wLength = 1
-        let d = NSMutableData(bytes: [on ? UInt8(1) : UInt8(0)], length: 1)
-        do {
-            try sendSync(dev, req, data: d, timeout: 0.5)
-            return true
-        } catch {
-            lastError = "mute: \(error.localizedDescription)"
-            QBLog.log("directUSB: \(lastError)")
-            return false
+        withDevice(false) { dev in
+            var req = IOUSBDeviceRequest()
+            req.bmRequestType = 0x40
+            req.bRequest = 0x35
+            req.wIndex = channel
+            req.wLength = 1
+            let d = NSMutableData(bytes: [on ? UInt8(1) : UInt8(0)], length: 1)
+            do {
+                try sendSync(dev, req, data: d, timeout: 0.5)
+                return true
+            } catch {
+                _lastError = "mute: \(error.localizedDescription)"
+                QBLog.log("directUSB: \(_lastError)")
+                return false
+            }
         }
     }
 
@@ -244,12 +279,6 @@ final class DirectUSBClient {
     /// Instrument uses 0x3e. Line modes do not have a preamp gain register.
     static func gainRegister(forAppMode app: Int) -> UInt8? {
         InputMode(rawValue: app)?.gainRegister
-    }
-
-    /// Compatibility wrapper for the canonical protocol-domain decoder.
-    /// New code should use `ProtocolDomain.boolean(fromByte:)` directly.
-    static func boolean(fromByte byte: UInt8) -> Bool? {
-        ProtocolDomain.boolean(fromByte: byte)
     }
 
     /// Clamp before converting to Int: finite but enormous values must not
@@ -265,22 +294,24 @@ final class DirectUSBClient {
     /// Mic. The preamp range is 0…75 dB UP, so the byte is |dB|.
     @discardableResult
     func setInputGain(input: UInt16, db: Double, appMode: InputMode) -> Bool {
-        guard let dev = device, let bRequest = appMode.gainRegister,
-              let byte = Self.gainByte(for: db) else { return false }
-        var req = IOUSBDeviceRequest()
-        req.bmRequestType = 0x40
-        req.bRequest = bRequest
-        req.wValue = 0
-        req.wIndex = input
-        req.wLength = 1
-        let d = NSMutableData(bytes: [byte], length: 1)
-        do {
-            try sendSync(dev, req, data: d, timeout: 0.5)
-            return true
-        } catch {
-            lastError = "input gain: \(error.localizedDescription)"
-            QBLog.log("directUSB: \(lastError)")
-            return false
+        withDevice(false) { dev in
+            guard let bRequest = appMode.gainRegister,
+                  let byte = Self.gainByte(for: db) else { return false }
+            var req = IOUSBDeviceRequest()
+            req.bmRequestType = 0x40
+            req.bRequest = bRequest
+            req.wValue = 0
+            req.wIndex = input
+            req.wLength = 1
+            let d = NSMutableData(bytes: [byte], length: 1)
+            do {
+                try sendSync(dev, req, data: d, timeout: 0.5)
+                return true
+            } catch {
+                _lastError = "input gain: \(error.localizedDescription)"
+                QBLog.log("directUSB: \(_lastError)")
+                return false
+            }
         }
     }
 
@@ -346,21 +377,22 @@ final class DirectUSBClient {
     /// MATRIX's addressing (wValue = input, wIndex = output) needs it.
     @discardableResult
     func setRawByteValue(_ reg: UInt8, wValue: UInt16, index: UInt16, byte: UInt8) -> Bool {
-        guard let dev = device else { return false }
-        var req = IOUSBDeviceRequest()
-        req.bmRequestType = 0x40
-        req.bRequest = reg
-        req.wValue = wValue
-        req.wIndex = index
-        req.wLength = 1
-        let d = NSMutableData(bytes: [byte], length: 1)
-        do {
-            try sendSync(dev, req, data: d, timeout: 0.5)
-            return true
-        } catch {
-            lastError = "raw \(reg): \(error.localizedDescription)"
-            QBLog.log("directUSB: \(lastError)")
-            return false
+        withDevice(false) { dev in
+            var req = IOUSBDeviceRequest()
+            req.bmRequestType = 0x40
+            req.bRequest = reg
+            req.wValue = wValue
+            req.wIndex = index
+            req.wLength = 1
+            let d = NSMutableData(bytes: [byte], length: 1)
+            do {
+                try sendSync(dev, req, data: d, timeout: 0.5)
+                return true
+            } catch {
+                _lastError = "raw \(reg): \(error.localizedDescription)"
+                QBLog.log("directUSB: \(_lastError)")
+                return false
+            }
         }
     }
 
@@ -369,21 +401,22 @@ final class DirectUSBClient {
     /// routing register and any future single-byte setting.
     @discardableResult
     func setRawByte(_ reg: UInt8, index: UInt16, byte: UInt8) -> Bool {
-        guard let dev = device else { return false }
-        var req = IOUSBDeviceRequest()
-        req.bmRequestType = 0x40
-        req.bRequest = reg
-        req.wValue = 0
-        req.wIndex = index
-        req.wLength = 1
-        let d = NSMutableData(bytes: [byte], length: 1)
-        do {
-            try sendSync(dev, req, data: d, timeout: 0.5)
-            return true
-        } catch {
-            lastError = "raw \(reg): \(error.localizedDescription)"
-            QBLog.log("directUSB: \(lastError)")
-            return false
+        withDevice(false) { dev in
+            var req = IOUSBDeviceRequest()
+            req.bmRequestType = 0x40
+            req.bRequest = reg
+            req.wValue = 0
+            req.wIndex = index
+            req.wLength = 1
+            let d = NSMutableData(bytes: [byte], length: 1)
+            do {
+                try sendSync(dev, req, data: d, timeout: 0.5)
+                return true
+            } catch {
+                _lastError = "raw \(reg): \(error.localizedDescription)"
+                QBLog.log("directUSB: \(_lastError)")
+                return false
+            }
         }
     }
 
@@ -391,30 +424,23 @@ final class DirectUSBClient {
     /// (default ON), polarityInvert Ø = 0x13, phantom = 0x15. wIndex = input.
     @discardableResult
     func setInputFlag(_ reg: UInt8, input: UInt16, on: Bool) -> Bool {
-        guard let dev = device else { return false }
-        var req = IOUSBDeviceRequest()
-        req.bmRequestType = 0x40
-        req.bRequest = reg
-        req.wValue = 0
-        req.wIndex = input
-        req.wLength = 1
-        let d = NSMutableData(bytes: [on ? UInt8(1) : UInt8(0)], length: 1)
-        do {
-            try sendSync(dev, req, data: d, timeout: 0.5)
-            return true
-        } catch {
-            lastError = "input flag \(reg): \(error.localizedDescription)"
-            QBLog.log("directUSB: \(lastError)")
-            return false
+        withDevice(false) { dev in
+            var req = IOUSBDeviceRequest()
+            req.bmRequestType = 0x40
+            req.bRequest = reg
+            req.wValue = 0
+            req.wIndex = input
+            req.wLength = 1
+            let d = NSMutableData(bytes: [on ? UInt8(1) : UInt8(0)], length: 1)
+            do {
+                try sendSync(dev, req, data: d, timeout: 0.5)
+                return true
+            } catch {
+                _lastError = "input flag \(reg): \(error.localizedDescription)"
+                QBLog.log("directUSB: \(_lastError)")
+                return false
+            }
         }
-    }
-
-    /// +48V phantom power per input. Compatibility wrapper for the single
-    /// input-flag write path (register 0x15); new callers should use
-    /// `setInputFlag(0x15, input:…, on:…)` directly.
-    @discardableResult
-    func setPhantom(input: UInt16, on: Bool) -> Bool {
-        setInputFlag(0x15, input: input, on: on)
     }
 
     /// An input's TYPE — bRequest 0x16, wIndex = the input, 1 byte.
@@ -422,84 +448,88 @@ final class DirectUSBClient {
     /// 2=Mic, 3=Instrument. (0x36 is writable but NOT the type — parked.)
     @discardableResult
     func setInputType(input: UInt16, raw: UInt8) -> Bool {
-        guard let dev = device else { return false }
-        var req = IOUSBDeviceRequest()
-        req.bmRequestType = 0x40
-        req.bRequest = 0x16
-        req.wValue = 0
-        req.wIndex = input
-        req.wLength = 1
-        let d = NSMutableData(bytes: [raw], length: 1)
-        do {
-            try sendSync(dev, req, data: d, timeout: 0.5)
-            return true
-        } catch {
-            lastError = "input type: \(error.localizedDescription)"
-            QBLog.log("directUSB: \(lastError)")
-            return false
+        withDevice(false) { dev in
+            var req = IOUSBDeviceRequest()
+            req.bmRequestType = 0x40
+            req.bRequest = 0x16
+            req.wValue = 0
+            req.wIndex = input
+            req.wLength = 1
+            let d = NSMutableData(bytes: [raw], length: 1)
+            do {
+                try sendSync(dev, req, data: d, timeout: 0.5)
+                return true
+            } catch {
+                _lastError = "input type: \(error.localizedDescription)"
+                QBLog.log("directUSB: \(_lastError)")
+                return false
+            }
         }
     }
 
     /// The read-back for an input property (bmReq 0xC0, 1-byte response;
     /// wValue = 0, wIndex = the input — verified 11/7 with 0x34/0x36).
     func readInput(input: UInt16, bRequest: UInt8) -> UInt8? {
-        guard let dev = device else { return nil }
-        var req = IOUSBDeviceRequest()
-        req.bmRequestType = 0xC0
-        req.bRequest = bRequest
-        req.wValue = 0
-        req.wIndex = input
-        req.wLength = 1
-        let d = NSMutableData(data: Data(repeating: 0, count: 1))
-        do {
-            try sendSync(dev, req, data: d, timeout: 0.5)
-            return (d as Data).first
-        } catch {
-            noteDead(error as NSError)
-            lastError = "input read: \(error.localizedDescription)"
-            return nil
+        withDevice(nil) { dev in
+            var req = IOUSBDeviceRequest()
+            req.bmRequestType = 0xC0
+            req.bRequest = bRequest
+            req.wValue = 0
+            req.wIndex = input
+            req.wLength = 1
+            let d = NSMutableData(data: Data(repeating: 0, count: 1))
+            do {
+                try sendSync(dev, req, data: d, timeout: 0.5)
+                return (d as Data).first
+            } catch {
+                noteDead(error as NSError)
+                _lastError = "input read: \(error.localizedDescription)"
+                return nil
+            }
         }
     }
 
     /// The read-back for a matrix cell (bmReq 0xC0, 1-byte response;
     /// wValue = the input, wIndex = the output).
     func readCell(wValue input: UInt16, index: UInt16, bRequest: UInt8) -> UInt8? {
-        guard let dev = device else { return nil }
-        var req = IOUSBDeviceRequest()
-        req.bmRequestType = 0xC0
-        req.bRequest = bRequest
-        req.wValue = input
-        req.wIndex = index
-        req.wLength = 1
-        let d = NSMutableData(data: Data(repeating: 0, count: 1))
-        do {
-            try sendSync(dev, req, data: d, timeout: 0.5)
-            return (d as Data).first
-        } catch {
-            noteDead(error as NSError)
-            lastError = "cell read: \(error.localizedDescription)"
-            return nil
+        withDevice(nil) { dev in
+            var req = IOUSBDeviceRequest()
+            req.bmRequestType = 0xC0
+            req.bRequest = bRequest
+            req.wValue = input
+            req.wIndex = index
+            req.wLength = 1
+            let d = NSMutableData(data: Data(repeating: 0, count: 1))
+            do {
+                try sendSync(dev, req, data: d, timeout: 0.5)
+                return (d as Data).first
+            } catch {
+                noteDead(error as NSError)
+                _lastError = "cell read: \(error.localizedDescription)"
+                return nil
+            }
         }
     }
 
     /// The read-back for a multi-byte block (bmReq 0xC0; wIndex = the
     /// block selector) — the 0x10 mixer snapshot blocks (28 bytes).
     func readBlock(index: UInt16, bRequest: UInt8, length: Int) -> [UInt8]? {
-        guard let dev = device else { return nil }
-        var req = IOUSBDeviceRequest()
-        req.bmRequestType = 0xC0
-        req.bRequest = bRequest
-        req.wValue = 0
-        req.wIndex = index
-        req.wLength = UInt16(length)
-        let d = NSMutableData(data: Data(repeating: 0, count: length))
-        do {
-            try sendSync(dev, req, data: d, timeout: 0.5)
-            return (d as Data).map { $0 }
-        } catch {
-            noteDead(error as NSError)
-            lastError = "block read: \(error.localizedDescription)"
-            return nil
+        withDevice(nil) { dev in
+            var req = IOUSBDeviceRequest()
+            req.bmRequestType = 0xC0
+            req.bRequest = bRequest
+            req.wValue = 0
+            req.wIndex = index
+            req.wLength = UInt16(length)
+            let d = NSMutableData(data: Data(repeating: 0, count: length))
+            do {
+                try sendSync(dev, req, data: d, timeout: 0.5)
+                return (d as Data).map { $0 }
+            } catch {
+                noteDead(error as NSError)
+                _lastError = "block read: \(error.localizedDescription)"
+                return nil
+            }
         }
     }
 
@@ -507,21 +537,22 @@ final class DirectUSBClient {
     /// selector) — the 0x10 mixer snapshot blocks (28 bytes).
     @discardableResult
     func writeBlock(index: UInt16, bRequest: UInt8, bytes: [UInt8]) -> Bool {
-        guard let dev = device else { return false }
-        var req = IOUSBDeviceRequest()
-        req.bmRequestType = 0x40
-        req.bRequest = bRequest
-        req.wValue = 0
-        req.wIndex = index
-        req.wLength = UInt16(bytes.count)
-        let d = NSMutableData(bytes: bytes, length: bytes.count)
-        do {
-            try sendSync(dev, req, data: d, timeout: 0.5)
-            return true
-        } catch {
-            lastError = "block write: \(error.localizedDescription)"
-            QBLog.log("directUSB: \(lastError)")
-            return false
+        withDevice(false) { dev in
+            var req = IOUSBDeviceRequest()
+            req.bmRequestType = 0x40
+            req.bRequest = bRequest
+            req.wValue = 0
+            req.wIndex = index
+            req.wLength = UInt16(bytes.count)
+            let d = NSMutableData(bytes: bytes, length: bytes.count)
+            do {
+                try sendSync(dev, req, data: d, timeout: 0.5)
+                return true
+            } catch {
+                _lastError = "block write: \(error.localizedDescription)"
+                QBLog.log("directUSB: \(_lastError)")
+                return false
+            }
         }
     }
 
@@ -532,21 +563,22 @@ final class DirectUSBClient {
     /// solo/mute, 0x4C/0x4D the fader/pan.)
     @discardableResult
     func setOutputFlag(_ reg: UInt8, output: UInt16, on: Bool) -> Bool {
-        guard let dev = device else { return false }
-        var req = IOUSBDeviceRequest()
-        req.bmRequestType = 0x40
-        req.bRequest = reg
-        req.wValue = 0
-        req.wIndex = output
-        req.wLength = 1
-        let d = NSMutableData(bytes: [on ? UInt8(1) : UInt8(0)], length: 1)
-        do {
-            try sendSync(dev, req, data: d, timeout: 0.5)
-            return true
-        } catch {
-            lastError = "output flag: \(error.localizedDescription)"
-            QBLog.log("directUSB: \(lastError)")
-            return false
+        withDevice(false) { dev in
+            var req = IOUSBDeviceRequest()
+            req.bmRequestType = 0x40
+            req.bRequest = reg
+            req.wValue = 0
+            req.wIndex = output
+            req.wLength = 1
+            let d = NSMutableData(bytes: [on ? UInt8(1) : UInt8(0)], length: 1)
+            do {
+                try sendSync(dev, req, data: d, timeout: 0.5)
+                return true
+            } catch {
+                _lastError = "output flag: \(error.localizedDescription)"
+                QBLog.log("directUSB: \(_lastError)")
+                return false
+            }
         }
     }
 
@@ -582,22 +614,23 @@ final class DirectUSBClient {
     /// (hwout2…7 → 0…5), value = |dB| × 10, attenuation-only (0…240).
     @discardableResult
     func setOutputTrim(output: UInt16, db: Double) -> Bool {
-        guard let dev = device else { return false }
-        var req = IOUSBDeviceRequest()
-        req.bmRequestType = 0x40
-        req.bRequest = 0x18
-        req.wValue = 0
-        req.wIndex = output
-        req.wLength = 1
-        let atten = Swift.max(0, Swift.min(240, Int((-db * 10).rounded())))
-        let d = NSMutableData(bytes: [UInt8(atten)], length: 1)
-        do {
-            try sendSync(dev, req, data: d, timeout: 0.5)
-            return true
-        } catch {
-            lastError = "output trim: \(error.localizedDescription)"
-            QBLog.log("directUSB: \(lastError)")
-            return false
+        withDevice(false) { dev in
+            var req = IOUSBDeviceRequest()
+            req.bmRequestType = 0x40
+            req.bRequest = 0x18
+            req.wValue = 0
+            req.wIndex = output
+            req.wLength = 1
+            let atten = Swift.max(0, Swift.min(240, Int((-db * 10).rounded())))
+            let d = NSMutableData(bytes: [UInt8(atten)], length: 1)
+            do {
+                try sendSync(dev, req, data: d, timeout: 0.5)
+                return true
+            } catch {
+                _lastError = "output trim: \(error.localizedDescription)"
+                QBLog.log("directUSB: \(_lastError)")
+                return false
+            }
         }
     }
 

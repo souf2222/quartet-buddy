@@ -1025,7 +1025,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         lastTree = tree
         // The device node's type is its serial — path-ids are hashed
         // per-serial, so pick this unit's id table before anything else.
-        PathIds.select(serial: GlueClient.quartetSerial(in: tree))
+        PathIds.select(serial: TreeDomain.quartetSerial(in: tree))
         if glue.state == .connected { syncSavedHardwareTrims() }
         // DeviceState owns the canonical input/monitor merge and commit. The
         // composition root applies it directly; the control window receives
@@ -1041,7 +1041,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // not wipe values or flip deviceUsable off by inventing unknown.
             QBLog.log("tree: partial/invalid live output gains — retaining last-known state")
         }
-        if let tb = GlueClient.findNode(in: tree, type: "Talkback"),
+        if let tb = TreeDomain.findNode(in: tree, type: "Talkback"),
            let props = tb["props"] as? [String: Any],
            let on = props["talkbackOn"] as? Bool {
             talkbackOn = on
@@ -1074,35 +1074,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // connected-era path); offline = nil = the offline branches own it.
         glue.onSetProperty = { [weak self] event in
             guard let self else { return }
-            // so does the Quartet Control window (live updates + Learn mode)
-            QuartetControlController.shared.handle(event)
-            switch event.id {
-            case PathIds.active.hwout0Gain where event.tag == 4:
-                if let db = event.value.readDouble(), GainDomain.isValidDB(db) {
-                    self.setGain(.mainOut, db)
-                    self.syncMacSlider()
-                }
-            case PathIds.active.hwout1Gain where event.tag == 4:
-                if let db = event.value.readDouble(), GainDomain.isValidDB(db) {
-                    self.setGain(.headphones, db)
-                    self.syncMacSlider()
-                }
-            case PathIds.active.hwout0Mute where event.tag == 3:
-                if let on = event.boolValue { self.setMuted(.mainOut, on) }
-            case PathIds.active.hwout1Mute where event.tag == 3:
-                if let on = event.boolValue { self.setMuted(.headphones, on) }
-            case PathIds.active.hwout0Dim where event.tag == 3:
-                if let on = event.boolValue { self.speakerDim = on }
-            case let id where event.tag == 3 && PathIds.active.hwout0Sum == id:
-                if let on = event.boolValue { self.speakerSum = on }
-            case let id where event.tag == 3 && PathIds.active.hwout1Dim == id:
-                if let on = event.boolValue { self.headphoneDim = on }
-            case let id where event.tag == 3 && PathIds.active.hwout1Sum == id:
-                if let on = event.boolValue { self.headphoneSum = on }
-            case PathIds.talkbackOn where event.tag == 3:
-                if let on = event.boolValue { self.talkbackOn = on }
-            default:
-                break
+            let control = QuartetControlController.shared
+            // The single reducer owns every DeviceState mutation. Learn mode
+            // suppresses input commits just as the old controller path did;
+            // output and talkback side effects still follow the event stream.
+            let reduction = self.deviceState.applySetProperty(
+                event, updateInputs: !control.isLearning)
+            control.handle(event)
+            if !control.isLearning && reduction.changed {
+                control.refresh()
+            }
+            if reduction.gainOutput != nil && reduction.gain != nil {
+                self.syncMacSlider()
+            }
+            if let on = reduction.talkbackOn {
+                self.talkbackOn = on
             }
             self.refreshMenu()
         }
@@ -1990,8 +1976,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func deviceNode() -> [String: Any]? {
         guard let tree = lastTree,
-              let serial = GlueClient.quartetSerial(in: tree) else { return nil }
-        return GlueClient.findNode(in: tree, type: serial)
+              let serial = TreeDomain.quartetSerial(in: tree) else { return nil }
+        return TreeDomain.findNode(in: tree, type: serial)
     }
 
     /// Current boolean state of a device-node property (`peakHold`,
@@ -1999,7 +1985,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// checkboxes. nil when no tree has arrived (checkboxes stay disabled).
     func deviceFlag(_ name: String) -> Bool? {
         guard let node = deviceNode(),
-              let v = GlueClient.intProp(node, name) else { return nil }
+              let v = TreeDomain.intProp(node, name) else { return nil }
         return v == 1
     }
 
@@ -2065,19 +2051,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                              selectedChannel: saved)
         }
         guard let tree = lastTree,
-              let talkback = GlueClient.findNode(in: tree, type: "Talkback"),
+              let talkback = TreeDomain.findNode(in: tree, type: "Talkback"),
               let props = talkback["props"] as? [String: Any] else { return nil }
         // the container node, else the Talkback node itself (tolerates a
         // layout where the sources ARE direct children)
         var container = talkback
-        if let srcNode = GlueClient.findNode(in: talkback, type: "talkbackSources") {
+        if let srcNode = TreeDomain.findNode(in: talkback, type: "talkbackSources") {
             container = srcNode
         }
         var sources: [(String, Int)] = []
         if let children = container["children"] as? [[String: Any]] {
             for child in children where (child["type"] as? String) != "talkbackSources" {
                 guard let name = child["type"] as? String else { continue }
-                let channels = GlueClient.intProp(child, "numberOfInputChannels") ?? 1
+                let channels = TreeDomain.intProp(child, "numberOfInputChannels") ?? 1
                 sources.append((name, channels))
             }
         }
@@ -2188,7 +2174,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // The sweep snapshots transport eligibility on main before dispatch.
         // Capture only the client reference here: this closure runs on the
-        // serial read queue and must not inspect Glue/session state off main.
+        // serial read queue and must not inspect Glue state off main;
+        // DirectUSBClient readInput synchronizes its own session queue.
         let usb = self.directUSB
         control.readInputDirect = { i, bReq in
             // i ≥ 100 = the monitor slot (i-100); below = the input index
@@ -2418,24 +2405,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if self.glue.state != .connected {
                 return (0..<6).map { i -> (name: String, refLevel: Int?) in
                     let v = self.directUSB.readInput(input: UInt16(i), bRequest: 0xb6)
-                    return ("Analog Out \(i + 1)", v.map { $0 == 0 ? 2 : 3 })
+                    return ("Analog Out \(i + 1)", v.flatMap { GainDomain.lineOutRefLevel(fromByte: $0) })
                 }
             }
             if let dev = self.deviceNode() {
                 return (0..<6).map { i -> (name: String, refLevel: Int?) in
-                    guard let node = GlueClient.findNode(in: dev, type: "hwout\(i + 2)") else {
+                    guard let node = TreeDomain.findNode(in: dev, type: "hwout\(i + 2)") else {
                         return ("Analog Out \(i + 1)", nil)
                     }
                     let name = (node["props"] as? [String: Any])?["name"] as? String
                         ?? "Analog Out \(i + 1)"
-                    return (name, GlueClient.intProp(node, "analogRefLevel"))
+                    return (name, TreeDomain.intProp(node, "analogRefLevel"))
                 }
             }
             // 11.7 offline: the ref-level bit per output (0xb6, wIndex = out−2;
             // sweep-verified on Analog Out 1, +4=0/−10=1)
             return (0..<6).map { i -> (name: String, refLevel: Int?) in
                 let v = self.directUSB.readInput(input: UInt16(i), bRequest: 0xb6)
-                return ("Analog Out \(i + 1)", v.map { $0 == 0 ? 2 : 3 })
+                return ("Analog Out \(i + 1)", v.flatMap { GainDomain.lineOutRefLevel(fromByte: $0) })
             }
         }
         settingsWindow.writeLineOutLevel = { [weak self] i, v in
@@ -2476,7 +2463,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let idx = 2 * pair      // hwout2, hwout4, hwout6 → 0, 2, 4
                     let v = self.directUSB.readInput(input: UInt16(idx), bRequest: 0x18)
                     return ("Out \(2 * pair + 1) / \(2 * pair + 2)",
-                            v.map { -Double(Int($0)) / 10.0 })
+                            v.flatMap { GainDomain.hardwareTrim(fromByte: $0) })
                 }
             }
             guard let dev = self.deviceNode() else {
@@ -2486,17 +2473,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let idx = 2 * pair      // hwout2, hwout4, hwout6 → 0, 2, 4
                     let v = self.directUSB.readInput(input: UInt16(idx), bRequest: 0x18)
                     return ("Out \(2 * pair + 1) / \(2 * pair + 2)",
-                            v.map { -Double(Int($0)) / 10.0 })
+                            v.flatMap { GainDomain.hardwareTrim(fromByte: $0) })
                 }
             }
             return (0...2).map { pair -> (name: String, trim: Double?) in
-                let left = GlueClient.findNode(in: dev, type: "hwout\(2 * pair + 2)")
-                let right = GlueClient.findNode(in: dev, type: "hwout\(2 * pair + 3)")
+                let left = TreeDomain.findNode(in: dev, type: "hwout\(2 * pair + 2)")
+                let right = TreeDomain.findNode(in: dev, type: "hwout\(2 * pair + 3)")
                 let propsL = left.flatMap { $0["props"] as? [String: Any] }
                 let propsR = right.flatMap { $0["props"] as? [String: Any] }
                 let nameL = (propsL?["name"] as? String) ?? "Out \(2 * pair + 1)"
                 let nameR = (propsR?["name"] as? String) ?? "Out \(2 * pair + 2)"
-                return ("\(nameL) / \(nameR)", left.flatMap { GlueClient.doubleProp($0, "trim") })
+                return ("\(nameL) / \(nameR)", left.flatMap { TreeDomain.doubleProp($0, "trim") })
             }
         }
         settingsWindow.writeHwoutTrim = { [weak self] pair, db in
@@ -2535,11 +2522,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self, let dev = self.deviceNode() else { return nil }
             var out: [String] = []
             for i in 0..<4 {
-                out.append(GlueClient.findNode(in: dev, type: "hwin\(i)")
+                out.append(TreeDomain.findNode(in: dev, type: "hwin\(i)")
                     .flatMap { ($0["props"] as? [String: Any])?["name"] as? String } ?? "")
             }
             for i in 0..<8 {
-                out.append(GlueClient.findNode(in: dev, type: "hwout\(i)")
+                out.append(TreeDomain.findNode(in: dev, type: "hwout\(i)")
                     .flatMap { ($0["props"] as? [String: Any])?["name"] as? String } ?? "")
             }
             out.append(contentsOf: (0..<4).map { QuartetControlController.savedName($0) })
@@ -2634,16 +2621,4 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Insert shortcuts
 
-}
-
-private extension Data {
-    /// A truncated double is unknown, never an invented 0 dB.
-    func readDouble() -> Double? {
-        guard count >= 8 else { return nil }
-        var v: UInt64 = 0
-        for i in stride(from: 7, through: 0, by: -1) {
-            v = (v << 8) | UInt64(self[startIndex + i])
-        }
-        return Double(bitPattern: v)
-    }
 }

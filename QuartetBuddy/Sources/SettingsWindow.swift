@@ -973,6 +973,19 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
         }
     }
 
+    /// Touchscreen checkboxes must be able to represent an unknown reading;
+    /// AppKit otherwise coerces `.mixed` to `.on` when this is not enabled.
+    static func makeTouchscreenCheckbox(title: String, target: AnyObject?, action: Selector?) -> NSButton {
+        let check = NSButton(checkboxWithTitle: title, target: target, action: action)
+        check.allowsMixedState = true
+        return check
+    }
+
+    static func touchscreenCheckboxState(_ value: Bool?) -> NSControl.StateValue {
+        guard let value else { return .mixed }
+        return value ? .on : .off
+    }
+
     private func buildQuartetControls(_ stack: NSStackView) {
         // Touchscreen preferences — the same bits the Quartet's own
         // touchscreen settings page flips, written straight through
@@ -986,8 +999,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
             ("lockHomeScreen", "Lock home screen",
              "Locks the touchscreen to its home screen (needs the touchscreen to unlock again)."),
         ] {
-            let check = NSButton(checkboxWithTitle: title, target: self,
-                                 action: #selector(deviceFlagChanged(_:)))
+            let check = Self.makeTouchscreenCheckbox(title: title, target: self,
+                                                     action: #selector(deviceFlagChanged(_:)))
             check.identifier = NSUserInterfaceItemIdentifier(key)
             check.toolTip = tip
             stack.addArrangedSubview(check)
@@ -1097,7 +1110,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
         defer { touchscreenSyncing = false }
         for (key, check) in touchscreenChecks {
             let value: Bool?
-            if let props, let glued = GlueClient.boolIn(props, key) {
+            if let props, let glued = TreeDomain.boolIn(props, key) {
                 value = glued
             } else if let v = readFlagDirect?(key),
                       let direct = ProtocolDomain.boolean(fromByte: v) {
@@ -1108,12 +1121,11 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
             }
             // Unknown is not a stale ON/OFF: show mixed and expose "unknown"
             // to accessibility before disabling the checkbox.
+            check.state = Self.touchscreenCheckboxState(value)
             if let value {
-                check.state = value ? .on : .off
                 check.setAccessibilityValue(value ? "on" : "off")
                 check.isEnabled = true
             } else {
-                check.state = .mixed
                 check.setAccessibilityValue("unknown")
                 check.isEnabled = false
             }
