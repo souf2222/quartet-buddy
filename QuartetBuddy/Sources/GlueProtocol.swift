@@ -190,6 +190,18 @@ enum GlueProtocol {
         d.append(value)
         return d
     }
+
+    /// Canonical little-endian SetProperty value decoders. Truncated payloads
+    /// remain unknown rather than becoming a zero or a truncated number.
+    static func double(from data: Data) -> Double? {
+        guard data.count >= 8 else { return nil }
+        return Double(bitPattern: data.readLE(at: data.startIndex))
+    }
+
+    static func int32(from data: Data) -> Int32? {
+        guard data.count >= 4 else { return nil }
+        return Int32(bitPattern: data.readLE(at: data.startIndex))
+    }
 }
 
 // MARK: - Data helpers

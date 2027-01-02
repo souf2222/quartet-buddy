@@ -1625,6 +1625,9 @@ class FunctionButton: NSButton {
         self.action = action
         isBordered = false
         focusRingType = .exterior
+        // Custom-drawn buttons use `.mixed` for unknown/inconsistent state;
+        // AppKit otherwise coerces it to `.on` and draws a false engaged state.
+        allowsMixedState = true
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
@@ -1632,6 +1635,7 @@ class FunctionButton: NSButton {
     override var isEnabled: Bool { didSet { needsDisplay = true } }
 
     var isEngaged: Bool { isEnabled && state == .on }
+    var isMixed: Bool { state == .mixed }
 
     /// Brighten a color (hover lift on engaged fills).
     static func lift(_ c: NSColor, _ fraction: CGFloat) -> NSColor {
@@ -1700,12 +1704,14 @@ final class FunctionToggle: FunctionButton {
 
     override func draw(_ dirtyRect: NSRect) {
         let engaged = isEngaged
+        let mixed = isMixed
         let enabled = isEnabled
         let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
         let path = NSBezierPath(roundedRect: rect,
                                 xRadius: cornerRadius, yRadius: cornerRadius)
         let fill: NSColor
         if !enabled { fill = GGTheme.subduedFill }
+        else if mixed { fill = hovering ? GGTheme.hoverFill : GGTheme.idleFill }
         else if engaged { fill = hovering ? Self.lift(accent, 0.08) : accent }
         else { fill = hovering ? GGTheme.hoverFill : GGTheme.idleFill }
         fill.setFill()
@@ -1721,6 +1727,7 @@ final class FunctionToggle: FunctionButton {
         // recedes. Dimming the text as well would make a section of the
         // interface unreadable just because the device is away.
         let text: NSColor = !enabled ? GGTheme.muted
+            : mixed ? GGTheme.softGray
             : engaged ? GGTheme.darkText : GGTheme.idleLabel
         let attr = NSAttributedString(string: label, attributes: [.font: titleFont, .foregroundColor: text])
         let s = attr.size()
@@ -1957,22 +1964,36 @@ final class LinkPairButton: FunctionButton {
     /// (setToggle appends its "— device unavailable" suffix on top when
     /// the pair can't be switched — keep the base short and plain.)
     private func refreshTooltip() {
-        toolTip = isLinked
-            ? pairText.prefix(1).uppercased() + pairText.dropFirst()
-                + " linked — click to unlink."
-            : "Link \(pairText)."
+        if isMixed {
+            // Never present an unknown/inconsistent pair as linked. setToggle
+            // adds the specific unknown/inconsistent reason to this base.
+            toolTip = "Link \(pairText)."
+        } else {
+            toolTip = isLinked
+                ? pairText.prefix(1).uppercased() + pairText.dropFirst()
+                    + " linked — click to unlink."
+                : "Link \(pairText)."
+        }
     }
 
     override var intrinsicContentSize: NSSize { NSSize(width: 32, height: 32) }
 
     override func draw(_ dirtyRect: NSRect) {
         let engaged = isEngaged
+        let mixed = isMixed
         let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
         let path = NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6)
         if !isEnabled {
             // device away: receded but READABLE — the state stays visible
             GGTheme.subduedFill.setFill()
             path.fill()
+        } else if mixed {
+            // UNKNOWN/INCONSISTENT: neutral, never the linked accent or glyph.
+            GGTheme.idleFill.setFill()
+            path.fill()
+            GGTheme.idleBorder.setStroke()
+            path.lineWidth = 1
+            path.stroke()
         } else if engaged {
             // LINKED: subtle blue bed + thin blue border — persistent
             Self.ink.withAlphaComponent(0.16).setFill()
@@ -1986,6 +2007,7 @@ final class LinkPairButton: FunctionButton {
             path.fill()
         }
         let color: NSColor = !isEnabled ? .disabledControlTextColor
+            : mixed ? GGTheme.softGray
             : engaged ? Self.ink : .separatorColor
         drawChain(color: color, linked: engaged)
     }
@@ -2661,29 +2683,43 @@ class IconButton: FunctionButton {
 
     override var intrinsicContentSize: NSSize { NSSize(width: 32, height: 32) }
 
+    /// The state-driven fill, kept separate from AppKit drawing so the
+    /// disabled+mixed presentation can be regression-tested without a window.
+    var fillColor: NSColor {
+        let engaged = isEngaged
+        let mixed = isMixed
+        let enabled = isEnabled
+        if !enabled && !engaged && (mixed || idleTint == nil) {
+            // An unavailable unknown icon recedes just like the other
+            // disabled toggle types; it must not look enabled.
+            return GGTheme.subduedFill
+        } else if mixed {
+            // Unknown global state stays neutral; it is not a muted ON tile.
+            return hovering ? GGTheme.hoverFill : GGTheme.idleFill
+        } else if engaged {
+            // the accent fill SURVIVES a temporary disable — e.g. Auto
+            // Gain All stays purple for the whole run while the button
+            // is non-interactive (the color reflects STATE, not hit-test)
+            return hovering ? Self.lift(accent, 0.08) : accent
+        } else if let tint = idleTint {
+            return hovering ? Self.lift(tint, 0.08) : tint
+        } else {
+            return hovering ? GGTheme.hoverFill : GGTheme.idleFill
+        }
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         let engaged = isEngaged
+        let mixed = isMixed
         let enabled = isEnabled
         let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
         // radius 4 — crisper than the chips (6), so these read as small
         // utility controls, not toolbar tiles
         let path = NSBezierPath(roundedRect: rect, xRadius: 4, yRadius: 4)
-        let fill: NSColor
-        if !enabled && !engaged && idleTint == nil {
-            fill = GGTheme.subduedFill
-        } else if engaged {
-            // the accent fill SURVIVES a temporary disable — e.g. Auto
-            // Gain All stays purple for the whole run while the button
-            // is non-interactive (the color reflects STATE, not hit-test)
-            fill = hovering ? Self.lift(accent, 0.08) : accent
-        } else if let tint = idleTint {
-            fill = hovering ? Self.lift(tint, 0.08) : tint
-        } else {
-            fill = hovering ? GGTheme.hoverFill : GGTheme.idleFill
-        }
+        let fill = fillColor
         fill.setFill()
         path.fill()
-        let onColoredTile = engaged || idleTint != nil
+        let onColoredTile = engaged || (idleTint != nil && !mixed)
         if enabled, !onColoredTile {
             GGTheme.idleBorder.setStroke()
             path.lineWidth = 1
@@ -2967,8 +3003,8 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
 
     private func readInputsFromDevice(force: Bool = false) {
         // Snapshot the callback and transport eligibility on main before any
-        // background work. The background closure must not re-read GlueClient
-        // or DirectUSBClient session state (both are main-thread owned).
+        // background work. GlueClient remains main-thread owned; DirectUSBClient
+        // readInput uses its own serialized session-state/transfer queue.
         guard let read = readInputDirect else { return }
         let directEligible = usesDirectTransport?() == true
         guard directEligible else { return }
@@ -3106,8 +3142,6 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         set { DeviceState.shared.update(monitors: newValue) }
     }
 
-    /// Input ganging bits — `hwin<i>.group` ids, same refresh cadence.
-    private var inputGroupIds: [[UInt8]] = Array(repeating: [], count: 4)
 
     private var window: NSWindow?
     private var suppressActions = false
@@ -3244,8 +3278,8 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
     /// The interface's display name — the device node's `name` (a
     /// hardware property, renameable), falling back to the model string.
     private static func interfaceName(from tree: [String: Any]) -> String {
-        guard let serial = GlueClient.quartetSerial(in: tree),
-              let dev = GlueClient.findNode(in: tree, type: serial),
+        guard let serial = TreeDomain.quartetSerial(in: tree),
+              let dev = TreeDomain.findNode(in: tree, type: serial),
               let props = dev["props"] as? [String: Any],
               let name = props["name"] as? String,
               !name.isEmpty else { return "Apogee Quartet" }
@@ -3255,7 +3289,7 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
     /// The connected unit's serial, when the tree carries one — shown at
     /// the footer's BOTTOM RIGHT (not in the title bar anymore).
     private static func serial(from tree: [String: Any]) -> String? {
-        GlueClient.quartetSerial(in: tree)
+        TreeDomain.quartetSerial(in: tree)
     }
 
     /// Coalesced entry point: a drag (write → echo) and any burst of
@@ -3645,6 +3679,9 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         } else if !insertLive {
             kind = .idle
             message = "Plug-in insert is off — loading a plug-in or changing a source turns it on"
+        } else if InsertServer.shared.tapSilent {
+            kind = .warning
+            message = "Plug-in tap is silent — check System Audio Recording permission and that audio is playing"
         } else {
             kind = .idle
             message = "Ready"
@@ -3722,12 +3759,21 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         let device = live == nil ? "not found" : "found"
         let rate = live.map { Self.rateLabel($0) } ?? "—"
         let insert = InsertServer.shared.running ? "running" : "off"
+        let tap: String
+        if !InsertServer.shared.running {
+            tap = "off"
+        } else if InsertServer.shared.tapSilent {
+            tap = "silent — check System Audio Recording permission"
+        } else {
+            tap = "live"
+        }
         return """
         Direct USB: \(usb)
         Apogee Control 2 (Glue): not used
         Core Audio device: \(device)
         Sample rate: \(rate)
         Plug-in insert: \(insert)
+        Plug-in tap: \(tap)
         """
     }
 
@@ -3760,13 +3806,16 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
     private var feedbackPopover: NSPopover?
 
     // Compatibility wrappers for callers of the old controller helpers. The
-    // canonical merge rules live in DeviceState, not in this UI controller.
+    // canonical indexed-node and whole-tree rules live in DeviceState.
     static func mergedInputState(_ current: InputState, tree: [String: Any], index: Int) -> InputState {
-        DeviceState.mergedInputState(current, tree: tree, index: index)
+        DeviceState.mergeInputNode(current,
+                                   node: TreeDomain.findNode(in: tree, type: "hwin\(index)"))
     }
 
     static func mergedMonitorState(_ current: MonitorState, tree: [String: Any], output: Int) -> MonitorState {
-        DeviceState.mergedMonitorState(current, tree: tree, output: output)
+        guard (0..<2).contains(output) else { return current }
+        return DeviceState.mergeMonitorNode(
+            current, node: TreeDomain.findNode(in: tree, type: "hwout\(output)")).state
     }
 
     static func mergedTreeStates(_ tree: [String: Any],
@@ -3775,7 +3824,9 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         inputs: [InputState], monitors: [MonitorState],
         mainGain: Double?, headphonesGain: Double?
     ) {
-        DeviceState.mergedTreeStates(tree, currentInputs: currentInputs, currentMonitors: currentMonitors)
+        DeviceState.mergedTreeStates(tree,
+                                     currentInputs: currentInputs,
+                                     currentMonitors: currentMonitors)
     }
 
     /// Full-state sync from the glue tree. This is deliberately a thin wrapper:
@@ -3803,86 +3854,16 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
             serialField?.isHidden = false
             serialField?.toolTip = "Apogee Quartet · \(serial)"
         }
-        // input ganging ids (hwinN.group) — for echo matching + writes
-        if let serial = Self.serial(from: tree) {
-            for i in 0..<4 { inputGroupIds[i] = PathIds.hash("/dev/\(serial)/hwin/hwin\(i)/group") }
-        } else {
-            for i in 0..<4 { inputGroupIds[i] = [] }
-        }
         refresh()
     }
 
-    /// Live setProperty events: update whichever control the id belongs to.
-    /// While Learn mode runs, the stream instead feeds the capture.
-    func handle(_ event: GlueClient.SetPropertyEvent) {
+    /// Live setProperty side effects. The composition root applies the one
+    /// canonical DeviceState reducer; this method owns Learn capture and
+    /// Auto Gain observations rather than maintaining a second state path.
+    func handle(_ event: GlueSetPropertyEvent) {
         if isLearning { learnHandle(event); return }
         if AutoGainEngine.shared.isRunning {
             AutoGainEngine.shared.noteGlueEvent(id: event.id, tag: event.tag, value: event.value)
-        }
-        // The event owns the single protocol boolean decoder; invalid or
-        // truncated payloads remain unknown and cannot erase last-known state.
-        let boolValue = event.boolValue
-        // ganging echoes (hwin<i>.group) — anyone can toggle a link
-        if event.tag == 3, !inputGroupIds.isEmpty,
-           let idx = inputGroupIds.firstIndex(of: event.id), let value = boolValue {
-            if inputs[idx].group != value {
-                inputs[idx].group = value
-                refresh()
-            }
-        }
-        let t = PathIds.active
-        for i in 0..<4 {
-            if event.tag == 1, let id = t.hwinRefLevel[i], id == event.id,
-               let v = event.value.readInt32(),
-               let mode = InputMode(rawValue: Int(v)) {
-                inputs[i].refLevel = mode
-                refresh()
-            }
-            if event.tag == 4, let id = t.hwinMicGain[i], id == event.id,
-               let v = event.value.readDouble(), GainDomain.isValidInputGain(v) {
-                inputs[i].micGain = v; refresh()
-            }
-            if event.tag == 4, let id = t.hwinInstGain[i], id == event.id,
-               let v = event.value.readDouble(), GainDomain.isValidInputGain(v) {
-                inputs[i].instGain = v; refresh()
-            }
-            if event.tag == 3, let id = t.hwinPhantom[i], id == event.id, let value = boolValue {
-                inputs[i].phantom = value; refresh()
-            }
-            if event.tag == 3, let id = t.hwinSoftLimit[i], id == event.id, let value = boolValue {
-                inputs[i].softLimit = value; refresh()
-            }
-            if event.tag == 3, let id = t.hwinPolarity[i], id == event.id, let value = boolValue {
-                inputs[i].polarity = value; refresh()
-            }
-        }
-        for o in 0..<2 {
-            if event.tag == 4, o == 0, t.hwout0Gain == event.id,
-               let v = event.value.readDouble(), GainDomain.isValidDB(v) {
-                monitors[0].gain = v; refresh()
-            }
-            if event.tag == 4, o == 1, t.hwout1Gain == event.id,
-               let v = event.value.readDouble(), GainDomain.isValidDB(v) {
-                monitors[1].gain = v; refresh()
-            }
-            if event.tag == 3, o == 0, t.hwout0Mute == event.id, let value = boolValue {
-                monitors[0].mute = value; refresh()
-            }
-            if event.tag == 3, o == 1, t.hwout1Mute == event.id, let value = boolValue {
-                monitors[1].mute = value; refresh()
-            }
-            if event.tag == 3, o == 0, t.hwout0Dim == event.id, let value = boolValue {
-                monitors[0].dim = value; refresh()
-            }
-            if event.tag == 3, o == 1, t.hwout1Dim == event.id, let value = boolValue {
-                monitors[1].dim = value; refresh()
-            }
-            if event.tag == 3, o == 0, t.hwout0Sum == event.id, let value = boolValue {
-                monitors[0].sum = value; refresh()
-            }
-            if event.tag == 3, o == 1, t.hwout1Sum == event.id, let value = boolValue {
-                monitors[1].sum = value; refresh()
-            }
         }
     }
 
@@ -3963,16 +3944,16 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         refresh()
     }
 
-    private func learnHandle(_ event: GlueClient.SetPropertyEvent) {
+    private func learnHandle(_ event: GlueSetPropertyEvent) {
         guard !learnQueue.isEmpty else { return }
         let target = learnQueue[0]
         guard event.tag == target.tag,
               !PathIds.active.knownIds.contains(event.id) else { return }
         switch event.tag {
         case 4:
-            guard let v = event.value.readDouble(), v >= -1, v <= 80 else { return }
+            guard let v = GlueProtocol.double(from: event.value), v >= -1, v <= 80 else { return }
         case 1:
-            guard let v = event.value.readInt32(), (1...4).contains(v) else { return }
+            guard let v = GlueProtocol.int32(from: event.value), (1...4).contains(v) else { return }
         default: break
         }
         PathIds.learn(id: event.id, key: target.key)
@@ -4259,7 +4240,7 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         // tree-sourced rate is STALE right after our own write (the popup
         // would "snap back" to the pre-write rate — live-tested Oct 21 2026).
         let treeRate = onSeedTree?().flatMap { tree -> Double? in
-            guard let serial = GlueClient.quartetSerial(in: tree) else { return nil }
+            guard let serial = TreeDomain.quartetSerial(in: tree) else { return nil }
             func find(_ n: [String: Any]) -> [String: Any]? {
                 if n["type"] as? String == serial { return n }
                 for c in n["children"] as? [[String: Any]] ?? [] {
@@ -4267,7 +4248,7 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
                 }
                 return nil
             }
-            return find(tree).flatMap { GlueClient.doubleProp($0, "samplerate") }
+            return find(tree).flatMap { TreeDomain.doubleProp($0, "samplerate") }
         }
         let deviceRate = InsertServer.deviceSampleRate()
         // A tree that belongs to a device that has gone away is STALE:
@@ -6701,6 +6682,7 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
                            unknownTooltip: String? = nil) {
         // nil is UNKNOWN, not a real false. A disagreeing known pair can
         // explicitly opt into an enabled mixed/reconcile presentation.
+        b.allowsMixedState = true
         b.isEnabled = enabled && (value != nil || unknownEnabled)
         if let value {
             b.state = value ? .on : .off
@@ -6718,7 +6700,7 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
     }
 
     private func findTyped(_ node: [String: Any], _ type: String) -> [String: Any]? {
-        GlueClient.findNode(in: node, type: type)
+        TreeDomain.findNode(in: node, type: type)
     }
 
     private func parseDB(_ s: String) -> Double? {
@@ -6739,25 +6721,6 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
             AutoGainEngine.shared.cancelAll(reason: "control window closed")
         }
         AdatVisibility(false)
-    }
-}
-
-private extension Data {
-    func readDouble() -> Double? {
-        guard count >= 8 else { return nil }
-        var v: UInt64 = 0
-        for i in stride(from: 7, through: 0, by: -1) {
-            v = (v << 8) | UInt64(self[startIndex + i])
-        }
-        return Double(bitPattern: v)
-    }
-    func readInt32() -> Int32? {
-        guard count >= 4 else { return nil }
-        var v: UInt32 = 0
-        for i in stride(from: 3, through: 0, by: -1) {
-            v = (v << 8) | UInt32(self[startIndex + i])
-        }
-        return Int32(bitPattern: v)
     }
 }
 

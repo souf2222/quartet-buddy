@@ -9,18 +9,9 @@ final class GlueClient: NSObject, StreamDelegate {
         case connected
     }
 
-    struct SetPropertyEvent {
-        var id: [UInt8]
-        var tag: UInt8
-        var value: Data
-
-        /// The single protocol definition of a Glue boolean event. Both the
-        /// composition root and the control window consume this value so
-        /// invalid payloads cannot become a false toggle in one layer only.
-        var boolValue: Bool? {
-            ProtocolDomain.boolean(from: value)
-        }
-    }
+    /// Legacy spelling retained for existing callers; the value itself lives
+    /// in the transport-neutral Domain layer.
+    typealias SetPropertyEvent = GlueSetPropertyEvent
 
     var onState: ((State) -> Void)?
     var onTree: (([String: Any]) -> Void)?          // parsed setEntireTree

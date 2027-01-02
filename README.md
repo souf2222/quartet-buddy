@@ -63,21 +63,23 @@ front-panel pad assignments:
 | **Quartet Control** | One unified audio-control window (the old "Quartet Console" + "Outputs & Plug-ins" merged) with an explicit signal flow: **inputs → outputs & routing → monitor**. Per analog input — analog level (Mic / +4 dBu / −10 dBV / Instrument), preamp gain (mic and instrument keep their own values — the slider edits the active mode's; hidden at the line levels), signal meter, +48V (Mic only), soft limit, polarity, and **ganging** (a chain-link toggle on each channel-pair's divider — inputs 1–2 and 3–4; linked preamps move together, mirrored by the app exactly like the touchscreen's linked faders). Per stereo output pair — destination name, source (a grouped menu whose second section picks where the signal is taken from a mirrored source's chain: Pre-FX / Post-FX / Post-Trim), processing slot (enable / open / replace), output trim. A persistent bottom strip keeps Main Speakers + Headphones monitor level, mute, dim, mono always visible while the rest scrolls, and the window's subtitle shows the device's name. Reads are always live (tree poll); **write ids are computed from the device serial via the cracked descriptor hash** (see [`docs/protocol-notes.md`](docs/protocol-notes.md)) — every control works on any Quartet, no setup, no capture. |
 | **Optical inputs (ADAT)** | A single compact **Analog 1–4 \| Optical 1–8** **segmented bank selector** in the Inputs section header (two equal-width segments in one shared dark container — switching banks only changes the displayed input view). The Optical bank shows the optical inputs — digital inputs 1–8 via ADAT — as eight compact channel strips (4 × 2) — channel heading with its **Assist…/Stop/Recheck** button on one row, then the SAME live meter the analog strips use (4-pt track, zones, held-peak marker, clip lamp) with the inline held-peak readout ("−12.4", one decimal, colored by the held value's band) at its right end. No circular readout, no gain knob, no 48V button: the Quartet's ADAT preamps are the external converter's, and the interface doesn't imply hardware control it doesn't have. The channel count follows the LIVE stream configuration (at 88.2/96 kHz each lightpipe carries four channels); off-stream channels read "—". Names are app-side (Settings ▸ Quartet ▸ Channel Names ▸ Optical Inputs). |
 | **Optical Gain Assistant** | Assisted Gain for Optical 1–8 (the optical ADAT inputs) — measurement and guidance, not automatic gain control, inline on each channel strip. It measures the selected channels' highest SAMPLE peak for the Settings-defined duration (default 5 s), compares it with the target (default −12 dBFS, ±2 dB) and shows a relative instruction — "↑ Increase external gain by 8 dB" — which stays FROZEN while the user turns the external preamp's knob; **Recheck** runs a fresh measurement and verifies. The loop: Listen → Recommend → Manual adjustment → Recheck → Verified. The button follows the session state (Assist… → Stop while listening → Recheck when frozen); the two-line guidance appears ONLY on the strip hosting the session — "Play your loudest section" / "Listening · 3 s" while measuring, a **trailing Done** text action when frozen (never glued to the instruction's tail) — and collapses on Done; the idle strips carry no reserved space, the row grows just the two lines while the session runs, and the window re-fits once per open/close. A take without usable signal reads "No signal during measurement" (signal arriving later still shows on the active meter), a clipped take "Input clipped" without an exact correction off the ceiling. One assistant runs at a time; it never changes the audio signal, and it cedes the device's IOProc when an analog Auto Gain calibration runs. |
-| **Names** | Settings ▸ Names renames the hardware inputs (what the touchscreen and Apogee Control 2 show), the hardware outputs (Main Out / Headphones / Analog Out 1–6), and the app-side stereo-pair display names. |
+| **Names** | Settings ▸ Quartet ▸ Channel Names renames the hardware inputs (what the touchscreen and Apogee Control 2 show), the hardware outputs (Main Out / Headphones / Analog Out 1–6), and the app-side stereo-pair display names. |
 | **Hardware output routing** | Settings ▸ Quartet ▸ Outputs ▸ Routing & hardware trim: each output pair (Main Out = Out 1-2, Out 3-4, Out 5-6, Headphones = Out 7-8) plays a **USB playback pair** (Playback 1-2 / 3-4 / 5-6 / 7-8) or one of the **two hardware mixers** — the DAC's source selection, written straight to the unit's flash. The headphone's default = Playback 7-8. The touchscreen numbers the same jacks "Analog Out 1–6" (strip "Analog Out 1/2" = jack Out 3-4 … "Analog Out 5/6" = the Out 7-8 headphone pair); the ⓘ popover carries the full connector map. |
 | **Line out levels** | Settings ▸ Quartet ▸ Outputs ▸ Reference levels gives each of the six ¼" line outputs its own hardware reference level (+4 dBu / −10 dBV) — the grid runs Out 3…8 (the touchscreen's "Analog Out 1–6" strips; Out 7/8 are the headphone pair), the same knob the touchscreen's output settings drive. Independent channels, pairs not linked. |
 | **Talkback source** | Settings ▸ Talkback picks which input device the talkback helper listens to (Quartet inputs, MacBook mic, a Continuity iPhone mic — whatever is in the tree) and its input channel; talkback then works even when the Mac's default input isn't the Quartet. |
 | **Touchscreen prefs** | Settings ▸ Quartet ▸ Controls drives the unit's front-panel touchscreen preferences: meter peak hold, overload hold, and lock home screen — live registers, verified against the touchscreen itself. |
 | **Front-panel pads** | Settings ▸ Quartet ▸ Controls remaps the unit's A / B / C touchpads and the encoder push — written **once, straight to the unit's flash** (the assignments survive reboots, power cycles, and moving the unit between computers). The pads' menu = Mute / Dim / Sum to Mono (Speaker/Headphone/All), Clear Meters, Engage Speaker Set 1/2/3; **the toggles are encoder-only** (the device's pad enum doesn't carry them), so the encoder gets its own restricted menu — Mute Speaker/Headphone/All + Toggle Mute Speaker/HP — exactly like Apogee Control 2's. |
-| **Device buffer** | Settings ▸ Audio sets the Quartet's CoreAudio IO buffer (32…4096 frames) — the tree's `preferredBufferSize` is a daemon preference that never reaches the HAL (verified), so this writes the device property directly like the sample-rate selector. |
+| **Device buffer** | Settings ▸ Processing ▸ Audio engine sets the Quartet's CoreAudio IO buffer (32…4096 frames) — the tree's `preferredBufferSize` is a daemon preference that never reaches the HAL (verified), so this writes the device property directly like the sample-rate selector. |
 | **Connection awareness** | The menubar icon greys out when the Quartet isn't connected (USB-level detection, instant plug/unplug), and the status line reports one of "Quartet Not Connected", "Quartet Starting…", "Quartet Connected (direct USB)", or "Quartet Connected". |
 | **Control window & shortcuts** | Clicking the menubar Apogee logo toggles the full Quartet Control window; ⌘P pins/unpins it while it's focused. All keyboard shortcuts are configurable in Settings ▸ Shortcuts. |
 
 No media keys are ever intercepted — macOS handles the volume keys and F10
 natively, on whatever device is the current output (your MacBook speakers
 keep behaving normally). The Quartet's binding applies to its own macOS
-controls, and the app needs **no permissions at all** — no Input Monitoring,
-no prompts.
+controls. The app does **not require Input Monitoring** for its media-key
+binding. Auto Gain/optical measurements and AU insert capture can request
+microphone/audio-capture permission when those features are used; those
+feature-specific prompts are separate from Input Monitoring.
 
 ## Requirements
 
@@ -103,10 +105,13 @@ compiles the same `Sources/sources.txt` manifest as the app and needs no
 Quartet hardware; use `--no-launch` when checking a build without disrupting
 a running session.
 
-**No permissions needed.** The app never intercepts media keys and needs no
-TCC grants (no Input Monitoring, no prompts, nothing to re-grant after
-rebuilds). Volume keys and F10 work through macOS's own controls, bridged
-to the Quartet's hardware.
+**Permissions are feature-specific.** The app never intercepts media keys and
+does not require Input Monitoring. Auto Gain/optical gain measurements request
+microphone access and report a denial. AU insert capture requests System Audio
+Recording access; a running but silent tap is surfaced as a control-window
+warning and diagnostic to check that permission and whether audio is playing,
+instead of silently producing a reading. Volume keys and F10 work through
+macOS's own controls, bridged to the Quartet's hardware.
 
 > The build script signs the app with the **QuartetBuddy Developer**
 > certificate (created in your keychain during setup) so the Launch-at-Login
@@ -123,7 +128,7 @@ the app re-registers itself automatically on the next launch.
   the next/previous-output shortcuts) — what the macOS slider binding
   controls. Resets to Main Out whenever the app launches or the Quartet
   (re)connects.
-- **AU insert:** Settings ▸ Plug-ins ▸ *Plug-in insert active* turns the
+- **AU insert:** Settings ▸ Processing ▸ Plug-ins ▸ *Enable plug-in processing* turns the
   insert on; routing and the processing slots live in the Quartet Control
   window's **Outputs & Routing** section.
 - **New Quartet:** plug it in and it just works — no setup wizard and
