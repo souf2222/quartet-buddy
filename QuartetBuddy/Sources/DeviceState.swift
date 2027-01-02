@@ -65,8 +65,10 @@ final class DeviceState {
 extension DeviceState {
     /// Merge one already-indexed input node. Missing nodes/properties and
     /// corrupt values retain last-known state.
-    private static func mergeInputNode(_ current: InputState,
-                                       node: [String: Any]?) -> InputState {
+    /// Canonical indexed-node merge. The legacy controller compatibility
+    /// wrapper uses this same rule; there is no second merge implementation.
+    static func mergeInputNode(_ current: InputState,
+                               node: [String: Any]?) -> InputState {
         var merged = current
         guard let node else { return merged }
         if let name = (node["props"] as? [String: Any])?["name"] as? String {
@@ -96,14 +98,10 @@ extension DeviceState {
         return merged
     }
 
-    static func mergedInputState(_ current: InputState, tree: [String: Any], index: Int) -> InputState {
-        mergeInputNode(current, node: TreeDomain.findNode(in: tree, type: "hwin\(index)"))
-    }
-
     /// Merge one already-indexed output node and return its live gain from
     /// the same decode, avoiding a second property lookup/traversal.
-    private static func mergeMonitorNode(_ current: MonitorState,
-                                         node: [String: Any]?) -> (
+    static func mergeMonitorNode(_ current: MonitorState,
+                                 node: [String: Any]?) -> (
         state: MonitorState, liveGain: Double?
     ) {
         var merged = current
@@ -117,12 +115,6 @@ extension DeviceState {
         if let value = TreeDomain.boolProp(node, "dim") { merged.dim = value }
         if let value = TreeDomain.boolProp(node, "sum") { merged.sum = value }
         return (merged, liveGain)
-    }
-
-    static func mergedMonitorState(_ current: MonitorState, tree: [String: Any], output: Int) -> MonitorState {
-        guard (0..<2).contains(output) else { return current }
-        return mergeMonitorNode(current,
-                                node: TreeDomain.findNode(in: tree, type: "hwout\(output)")).state
     }
 
     /// Pure tree-application path shared by the state store, window wrapper,
@@ -160,7 +152,7 @@ extension DeviceState {
     /// Decode and reduce one SetProperty event without touching the store.
     /// Input updates can be suppressed during Learn mode; output updates and
     /// the app-scoped talkback value still follow the existing stream path.
-    static func reduceSetProperty(_ event: GlueClient.SetPropertyEvent,
+    static func reduceSetProperty(_ event: GlueSetPropertyEvent,
                                   currentInputs: [InputState],
                                   currentMonitors: [MonitorState],
                                   table: PathIds.DeviceTable,
@@ -247,7 +239,7 @@ extension DeviceState {
     /// produces at most one store notification, regardless of how many fields
     /// the event addresses.
     @discardableResult
-    func applySetProperty(_ event: GlueClient.SetPropertyEvent,
+    func applySetProperty(_ event: GlueSetPropertyEvent,
                           updateInputs: Bool = true) -> SetPropertyReduction {
         let groupIDs = (0..<4).map { PathIds.dev("hwin/hwin\($0)/group") ?? [] }
         let reduction = Self.reduceSetProperty(

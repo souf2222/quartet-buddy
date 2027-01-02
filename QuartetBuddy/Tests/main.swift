@@ -8,7 +8,8 @@ func expect(_ condition: Bool, _ message: String) {
 }
 
 final class MixedStateTestTarget: NSObject {
-    @objc func toggle(_ sender: NSButton) {}
+    var toggleCount = 0
+    @objc func toggle(_ sender: NSButton) { toggleCount += 1 }
     @objc func link(_ sender: NSButton) {}
     @objc func mute(_ sender: NSButton) {}
 }
@@ -285,6 +286,35 @@ do {
     expect(successorSplitSecond.remaining.isEmpty,
            "distant split successor left consumed bytes retained")
 
+    // A large frame delivered in many small chunks must not rescan its
+    // retained body on every read. The diagnostic counter covers magic/header
+    // inspection, not the one-time payload decode at completion.
+    let workPayload = GlueProtocol.encode(VTSRecord(
+        type: VTSType.setProperty.rawValue, flag: false,
+        data: Data(repeating: 0x5A, count: 1_000_000)))
+    let workFrame = GlueProtocol.wrapJuce(workPayload)
+    let workChunk = 1024
+    let workCallCount = (workFrame.count + workChunk - 1) / workChunk
+    let workParser = GlueFrameParser()
+    var workBuffered = Data()
+    var workFrames: [Data] = []
+    var maxWork = 0
+    for offset in stride(from: 0, to: workFrame.count, by: workChunk) {
+        workBuffered.append(Data(workFrame.prefix(min(offset + workChunk, workFrame.count))
+            .dropFirst(offset)))
+        let before = workParser.inspectedBytes
+        let result = workParser.parseAvailable(workBuffered)
+        maxWork = max(maxWork, workParser.inspectedBytes - before)
+        workFrames.append(contentsOf: result.frames)
+        workBuffered = result.remaining
+    }
+    expect(workFrames == [workPayload], "large fragmented frame was not emitted exactly once")
+    expect(workBuffered.isEmpty, "large fragmented frame left consumed bytes retained")
+    expect(maxWork <= workChunk + 16,
+           "large fragmented frame rescanned retained bytes in one call (\(maxWork) inspections)")
+    expect(workParser.inspectedBytes <= workFrame.count * 2 + workCallCount * 32,
+           "large fragmented frame accumulated quadratic scan work")
+
     // Direct-input mode/register mappings are pure and hardware-independent.
     expect(DirectUSBClient.gainRegister(forAppMode: 1) == 0x34, "Mic gain register")
     expect(DirectUSBClient.gainRegister(forAppMode: 4) == 0x3e, "Instrument gain register")
@@ -335,6 +365,12 @@ do {
     expect(ProtocolDomain.boolean(fromByte: 1) == true, "one boolean byte rejected")
     expect(ProtocolDomain.boolean(fromByte: 2) == nil, "invalid boolean byte accepted")
     expect(ProtocolDomain.boolean(fromByte: 255) == nil, "boolean sentinel accepted")
+    expect(DirectUSBClient.boolean(fromByte: 0) == false &&
+           DirectUSBClient.boolean(fromByte: 1) == true &&
+           DirectUSBClient.boolean(fromByte: 2) == nil,
+           "legacy direct-USB boolean wrapper changed")
+    expect(!usbSnapshots.setPhantom(input: 0, on: true),
+           "legacy phantom wrapper did not use the no-session fallback")
     expect(GainDomain.outputGain(fromByte: 65) == nil, "out-of-range output gain byte accepted")
     expect(GainDomain.outputGain(fromByte: 255) == nil, "output gain sentinel accepted")
     expect(GainDomain.outputGain(fromByte: 64) == -64, "valid output gain endpoint rejected")
@@ -366,7 +402,7 @@ do {
     eventTable.hwinRefLevel[0] = [1, 2, 3, 4]
     let reducerInputs = [InputState()]
     let reducerMonitors = [MonitorState(), MonitorState()]
-    let gainEvent = GlueClient.SetPropertyEvent(
+    let gainEvent = GlueSetPropertyEvent(
         id: eventTable.hwout0Gain, tag: 4, value: doubleData(-12))
     let reducedGain = DeviceState.reduceSetProperty(
         gainEvent, currentInputs: reducerInputs, currentMonitors: reducerMonitors,
@@ -502,6 +538,25 @@ do {
     expect(SettingsWindowController.touchscreenCheckboxState(true) == .on &&
            SettingsWindowController.touchscreenCheckboxState(false) == .off,
            "known touchscreen state mapping changed")
+
+    // A real click must never enter the AppKit off → mixed → on cycle.
+    // Unknown is a display state, not a third user toggle position.
+    let clickTarget = MixedStateTestTarget()
+    let clickCheckbox = SettingsWindowController.makeTouchscreenCheckbox(
+        title: "Click", target: clickTarget,
+        action: #selector(MixedStateTestTarget.toggle(_:)))
+    clickCheckbox.state = .off
+    clickCheckbox.performClick(nil)
+    expect(clickCheckbox.state == .on && clickTarget.toggleCount == 1,
+           "off touchscreen checkbox click did not produce ON and send its action")
+    clickCheckbox.performClick(nil)
+    expect(clickCheckbox.state == .off && clickTarget.toggleCount == 2,
+           "second touchscreen checkbox click did not produce OFF")
+    clickCheckbox.state = .mixed
+    clickCheckbox.performClick(nil)
+    expect(clickCheckbox.state == .on && clickTarget.toggleCount == 3,
+           "unknown touchscreen checkbox click did not resolve directly to ON")
+
     let mixedTarget = MixedStateTestTarget()
     let mixedButtons: [NSButton] = [
         FunctionToggle(title: "M", tag: 0, accent: .gray,
@@ -520,6 +575,19 @@ do {
     let mixedLink = mixedButtons[1] as! LinkPairButton
     expect(mixedLink.toolTip == "Link inputs 1 and 2.",
            "mixed link pair was presented as linked")
+
+    // Disabled + unknown must recede rather than taking the enabled mixed
+    // fill; enabling the same button restores the neutral mixed presentation.
+    let disabledMixedIcon = MuteAllIconButton(
+        tag: 0, accent: .gray, target: mixedTarget,
+        action: #selector(MixedStateTestTarget.mute(_:)))
+    disabledMixedIcon.state = .mixed
+    disabledMixedIcon.isEnabled = false
+    expect(disabledMixedIcon.fillColor == GGTheme.subduedFill,
+           "disabled mixed IconButton did not use the subdued fill")
+    disabledMixedIcon.isEnabled = true
+    expect(disabledMixedIcon.fillColor == GGTheme.idleFill,
+           "enabled mixed IconButton lost its neutral fill")
 
     // Toggle tooltips are recomputed from their base, so old reasons clear.
     expect(QuartetControlController.baseToggleToolTip(
@@ -571,6 +639,26 @@ do {
     expect(TreeDomain.boolIn(props, "missing") == nil, "missing tree boolean became a value")
     expect(TreeDomain.intProp(["props": props], "missing") == nil, "missing property became a value")
     expect(TreeDomain.doubleProp(["props": props], "missing") == nil, "missing double became a value")
+
+    // Legacy GlueClient tree helpers still forward to the same pure rules.
+    let wrapperTree: [String: Any] = [
+        "type": "quartet-wrapper-test",
+        "children": [[
+            "type": "hwin0",
+            "props": ["analogRefLevel": 4, "softLimit": 1, "gain": -12.0]
+        ]]
+    ]
+    let wrapperNode = GlueClient.findNode(in: wrapperTree, type: "hwin0")
+    expect(wrapperNode != nil, "legacy GlueClient findNode wrapper failed")
+    expect(GlueClient.quartetSerial(in: wrapperTree) == "quartet-wrapper-test",
+           "legacy GlueClient serial wrapper failed")
+    expect(GlueClient.intProp(wrapperNode, "analogRefLevel") == 4 &&
+           GlueClient.boolProp(wrapperNode, "softLimit") == true &&
+           GlueClient.doubleProp(wrapperNode, "gain") == -12,
+           "legacy GlueClient property wrappers changed")
+    expect(GlueClient.boolIn(["flag": 1], "flag") == true &&
+           GlueClient.intIn(["count": 2], "count") == 2,
+           "legacy GlueClient primitive wrappers changed")
     expect(GainDomain.isValidDB(-64) && GainDomain.isValidDB(0), "valid fader endpoints rejected")
     expect(!GainDomain.isValidDB(.nan), "NaN fader accepted")
     expect(!GainDomain.isValidDB(-255), "driver sentinel accepted")
@@ -638,6 +726,22 @@ do {
     expect(mergedPartial.monitors[1] == initialMonitors[1], "missing output node erased state")
     expect(mergedPartial.mainGain == nil && mergedPartial.headphonesGain == nil,
            "invalid/missing live gains were reported as present")
+
+    // The old controller entry points remain thin forwards to the canonical
+    // indexed-node and whole-tree implementations.
+    expect(QuartetControlController.mergedInputState(
+               initialInputs[0], tree: partialTree, index: 0) == mergedPartial.inputs[0],
+           "legacy controller input merge wrapper changed")
+    expect(QuartetControlController.mergedMonitorState(
+               initialMonitors[0], tree: partialTree, output: 0) == mergedPartial.monitors[0],
+           "legacy controller monitor merge wrapper changed")
+    let legacyTreeMerge = QuartetControlController.mergedTreeStates(
+        partialTree, currentInputs: initialInputs, currentMonitors: initialMonitors)
+    expect(legacyTreeMerge.inputs == mergedPartial.inputs &&
+           legacyTreeMerge.monitors == mergedPartial.monitors &&
+           legacyTreeMerge.mainGain == mergedPartial.mainGain &&
+           legacyTreeMerge.headphonesGain == mergedPartial.headphonesGain,
+           "legacy controller whole-tree wrapper changed")
 
     let livePartialTree: [String: Any] = [
         "children": [["type": "hwout0", "props": ["gain": -30.0]]]

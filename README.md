@@ -106,11 +106,12 @@ Quartet hardware; use `--no-launch` when checking a build without disrupting
 a running session.
 
 **Permissions are feature-specific.** The app never intercepts media keys and
-does not require Input Monitoring. Auto Gain/optical gain measurements and AU
-insert capture request microphone/audio-capture access when those features are
-used; a denial is reported honestly rather than silently producing a reading.
-Volume keys and F10 work through macOS's own controls, bridged to the Quartet's
-hardware.
+does not require Input Monitoring. Auto Gain/optical gain measurements request
+microphone access and report a denial. AU insert capture requests System Audio
+Recording access; a running but silent tap is surfaced as a control-window
+warning and diagnostic to check that permission and whether audio is playing,
+instead of silently producing a reading. Volume keys and F10 work through
+macOS's own controls, bridged to the Quartet's hardware.
 
 > The build script signs the app with the **QuartetBuddy Developer**
 > certificate (created in your keychain during setup) so the Launch-at-Login
@@ -127,7 +128,7 @@ the app re-registers itself automatically on the next launch.
   the next/previous-output shortcuts) — what the macOS slider binding
   controls. Resets to Main Out whenever the app launches or the Quartet
   (re)connects.
-- **AU insert:** Settings ▸ Processing ▸ Plug-ins ▸ *Plug-in insert active* turns the
+- **AU insert:** Settings ▸ Processing ▸ Plug-ins ▸ *Enable plug-in processing* turns the
   insert on; routing and the processing slots live in the Quartet Control
   window's **Outputs & Routing** section.
 - **New Quartet:** plug it in and it just works — no setup wizard and

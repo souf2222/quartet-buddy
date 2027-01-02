@@ -4,21 +4,34 @@ import Foundation
 /// this type decides which complete, checksum-valid payloads to emit and
 /// which bytes must remain for a later read.
 ///
-/// Each call scans the accumulated buffer coherently. In particular, a
-/// valid-looking but incomplete candidate is remembered as the earliest
-/// possible frame start, while scanning continues for a complete valid
-/// successor. If that successor is split across reads, the candidate and the
-/// partial successor remain available until the successor can be decoded;
-/// no relative cursor can accidentally resume past it.
+/// The parser retains plausible frame candidates and their offsets. Each
+/// call inspects only the new bytes (plus the three-byte magic overlap), so
+/// a large partial frame does not cause a quadratic rescan of its body.
 final class GlueFrameParser {
     struct Result {
         var frames: [Data]
         var remaining: Data
     }
 
-    /// Kept for the transport's connection/reset lifecycle. The parser no
-    /// longer carries cursor state, so there is nothing to reset here.
-    func reset() {}
+    private struct Candidate {
+        var offset: Int
+        var length: Int?
+    }
+
+    private var candidates: [Candidate] = []
+    private var lastRemainingCount = 0
+    private var lastRemainingPrefix = Data()
+
+    /// Diagnostic scan work, exposed internally for the streaming regression
+    /// test. Payload decoding is deliberately not included in this counter.
+    private(set) var inspectedBytes = 0
+
+    func reset() {
+        candidates.removeAll()
+        lastRemainingCount = 0
+        lastRemainingPrefix = Data()
+        inspectedBytes = 0
+    }
 
     /// One-shot convenience used by hardware-free tests and callers that have
     /// a complete buffer.
@@ -42,6 +55,11 @@ final class GlueFrameParser {
         return buffer.readLE(at: base) == GlueProtocol.juceMagic
     }
 
+    private func inspectMagic(_ buffer: Data, at start: Int) -> Bool {
+        inspectedBytes += 1
+        return Self.hasMagic(buffer, at: start)
+    }
+
     /// Whether the available suffix is a prefix of the little-endian magic
     /// value. Such a suffix must be retained so a magic header split across
     /// reads can be recognized when its remaining bytes arrive.
@@ -57,86 +75,174 @@ final class GlueFrameParser {
         return true
     }
 
-    /// Drain all complete frames currently available. `retainedFrom` is the
-    /// earliest plausible incomplete candidate; complete valid successors are
-    /// strong resynchronization evidence and supersede it. Proven-invalid
-    /// candidates and garbage are skipped byte-by-byte.
+    /// Validate only the record header already present. In particular, do
+    /// not copy the available partial body: a large frame can grow by 64 KiB
+    /// per read while this check remains constant-time.
+    private static func headerIsCorrupt(_ buffer: Data, candidate: Candidate) -> Bool {
+        guard let length = candidate.length,
+              buffer.count - candidate.offset >= 8 else { return false }
+        let bodyStart = candidate.offset + 8
+        guard bodyStart < buffer.count else { return false }
+        let sizeLength: Int
+        let first = buffer[Self.index(buffer, bodyStart)]
+        switch first & 0xC0 {
+        case 0x00: sizeLength = 1
+        case 0x40: sizeLength = 2
+        case 0x80: sizeLength = 4
+        default: return true
+        }
+        let needed = 2 + sizeLength
+        let available = min(needed, buffer.count - bodyStart)
+        guard available >= 3 else { return false }
+        let header = buffer.subdata(in:
+            Self.index(buffer, bodyStart)..<Self.index(buffer, bodyStart + available))
+        if !GlueProtocol.recordHeaderMaskIsValid(header) { return true }
+        if let recordLength = GlueProtocol.recordLength(in: header),
+           recordLength != length { return true }
+        return false
+    }
+
+    /// The caller supplies the previous `remaining` followed by new bytes.
+    /// Validate that prefix cheaply; if a different buffer is supplied, start
+    /// a fresh scan rather than applying offsets to unrelated data.
+    private func reconcile(_ buffer: Data) {
+        guard lastRemainingCount > 0 else { return }
+        let prefixMatches = buffer.count >= lastRemainingCount &&
+            Data(buffer.prefix(lastRemainingPrefix.count)) == lastRemainingPrefix
+        guard prefixMatches else {
+            candidates.removeAll()
+            lastRemainingCount = 0
+            lastRemainingPrefix = Data()
+            return
+        }
+    }
+
+    /// Return the earliest suffix (at most three bytes) that can become the
+    /// magic when more input arrives. Only bytes after the last emitted frame
+    /// are eligible; garbage before a retained candidate is not needed.
+    private static func partialMagicStart(_ buffer: Data, after: Int) -> Int {
+        let maximum = min(3, buffer.count - after)
+        guard maximum > 0 else { return buffer.count }
+        for count in stride(from: maximum, through: 1, by: -1) {
+            let start = buffer.count - count
+            if Self.isMagicPrefix(buffer, at: start) { return start }
+        }
+        return buffer.count
+    }
+
+    /// Drain all complete frames currently available. New magic candidates
+    /// are recorded as their bytes arrive; existing candidates are revalidated
+    /// without rescanning the retained body. A complete valid successor
+    /// supersedes any earlier partial candidate, matching the transport's
+    /// resynchronization rule.
     func parseAvailable(_ buffer: Data) -> Result {
+        reconcile(buffer)
         var frames: [Data] = []
-        var cursor = 0
-        var retainedFrom: Int?
 
-        while cursor < buffer.count {
-            let available = buffer.count - cursor
-
-            // A partial magic/header at the end is stream data, not garbage.
-            // Keep the earliest such suffix if no earlier candidate exists.
-            if available < 4 {
-                if retainedFrom == nil, Self.isMagicPrefix(buffer, at: cursor) {
-                    retainedFrom = cursor
-                }
-                break
+        // Three bytes of overlap catch a magic value split across reads.
+        // Every other inspected position is new since the previous call.
+        let scanStart = lastRemainingCount > 0 ? max(0, lastRemainingCount - 3) : 0
+        var newCandidates: [Candidate] = []
+        var knownOffsets = Set(candidates.map { $0.offset })
+        var offset = scanStart
+        while offset + 4 <= buffer.count {
+            if inspectMagic(buffer, at: offset), knownOffsets.insert(offset).inserted {
+                newCandidates.append(Candidate(offset: offset, length: nil))
             }
-            guard Self.hasMagic(buffer, at: cursor) else {
-                cursor += 1
-                continue
-            }
-            if available < 8 {
-                if retainedFrom == nil { retainedFrom = cursor }
-                break
-            }
-
-            let length = Int(buffer.readLE(at: Self.index(buffer, cursor + 4)) as UInt32)
-            guard GlueProtocol.isValidFrameLength(length) else {
-                cursor += 1
-                continue
-            }
-
-            let frameEnd = cursor + 8 + length
-            if frameEnd <= buffer.count {
-                let body = Self.payload(buffer, cursor, length)
-                guard GlueProtocol.decodeExact(body) != nil else {
-                    // A checksum-bad, truncated, or trailing-byte pseudo-frame
-                    // may have a corrupt declared length. Skip one byte and
-                    // look for the next real magic instead of consuming it.
-                    cursor += 1
-                    continue
-                }
-                frames.append(body)
-                cursor = frameEnd
-                // The complete valid frame supersedes any earlier partial
-                // candidate, including one whose declared body is still
-                // incomplete. This is the resynchronization rule.
-                retainedFrom = nil
-                continue
-            }
-
-            // Validate the record header already available. A valid partial
-            // frame is retained; a corrupt declared length is skipped
-            // immediately instead of pinning the parser until 64 MB.
-            let availableLength = min(length, available - 8)
-            let availableBody = Self.payload(buffer, cursor, availableLength)
-            if availableBody.count >= 3 {
-                if !GlueProtocol.recordHeaderMaskIsValid(availableBody) {
-                    cursor += 1
-                    continue
-                }
-                if let recordLength = GlueProtocol.recordLength(in: availableBody),
-                   recordLength != length {
-                    cursor += 1
-                    continue
-                }
-            }
-
-            // Do not advance past this candidate: on the next call the same
-            // accumulated buffer is scanned from its absolute start. Continue
-            // looking for a complete valid successor in the meantime.
-            if retainedFrom == nil { retainedFrom = cursor }
-            cursor += 1
+            offset += 1
         }
 
-        let remainingStart = retainedFrom ?? buffer.count
+        // Merge the already-sorted retained candidates with the new scan
+        // results, removing duplicates without another full-buffer scan.
+        var merged: [Candidate] = []
+        var oldIndex = 0, newIndex = 0
+        while oldIndex < candidates.count || newIndex < newCandidates.count {
+            if newIndex >= newCandidates.count ||
+                (oldIndex < candidates.count &&
+                 candidates[oldIndex].offset < newCandidates[newIndex].offset) {
+                merged.append(candidates[oldIndex])
+                oldIndex += 1
+            } else if oldIndex >= candidates.count ||
+                        newCandidates[newIndex].offset < candidates[oldIndex].offset {
+                merged.append(newCandidates[newIndex])
+                newIndex += 1
+            } else {
+                merged.append(candidates[oldIndex])
+                oldIndex += 1
+                newIndex += 1
+            }
+        }
+        candidates = merged
+
+        var consumedThrough = 0
+        var index = 0
+        while index < candidates.count {
+            var candidate = candidates[index]
+            let start = candidate.offset
+            guard start >= consumedThrough, inspectMagic(buffer, at: start) else {
+                candidates.remove(at: index)
+                continue
+            }
+
+            if candidate.length == nil {
+                guard buffer.count - start >= 8 else {
+                    index += 1
+                    continue
+                }
+                let length = Int(buffer.readLE(at: Self.index(buffer, start + 4)) as UInt32)
+                guard GlueProtocol.isValidFrameLength(length) else {
+                    candidates.remove(at: index)
+                    continue
+                }
+                candidate.length = length
+                candidates[index] = candidate
+            }
+
+            if Self.headerIsCorrupt(buffer, candidate: candidate) {
+                candidates.remove(at: index)
+                continue
+            }
+
+            let length = candidate.length!
+            let frameEnd = start + 8 + length
+            if frameEnd <= buffer.count {
+                let body = Self.payload(buffer, start, length)
+                if GlueProtocol.decodeExact(body) != nil {
+                    frames.append(body)
+                    consumedThrough = frameEnd
+                    // A valid frame is strong resynchronization evidence:
+                    // discard every earlier/overlapping candidate.
+                    let firstAfter = candidates.firstIndex { $0.offset >= frameEnd } ?? candidates.count
+                    candidates.removeSubrange(0..<firstAfter)
+                    index = 0
+                    continue
+                }
+                // A complete but invalid pseudo-frame is not retained. Its
+                // interior magic candidates were already recorded and remain
+                // available for resynchronization.
+                candidates.remove(at: index)
+                continue
+            }
+            index += 1
+        }
+
+        let remainingStart: Int
+        if let first = candidates.first {
+            remainingStart = max(consumedThrough, first.offset)
+        } else {
+            remainingStart = Self.partialMagicStart(buffer, after: consumedThrough)
+        }
+
         let remaining = remainingStart == 0 ? buffer : Data(buffer.dropFirst(remainingStart))
+        if remainingStart > 0 {
+            candidates = candidates.compactMap { candidate in
+                let shifted = candidate.offset - remainingStart
+                guard shifted >= 0 else { return nil }
+                return Candidate(offset: shifted, length: candidate.length)
+            }
+        }
+        lastRemainingCount = remaining.count
+        lastRemainingPrefix = Data(remaining.prefix(8))
         return Result(frames: frames, remaining: remaining)
     }
 }

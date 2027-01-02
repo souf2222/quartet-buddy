@@ -141,6 +141,20 @@ enum ProtocolDomain {
     }
 }
 
+/// Transport-neutral SetProperty value shared by the socket client, state
+/// reducer, Learn controller, and hardware-free tests. Keeping this value out
+/// of GlueClient preserves the domain boundary without breaking legacy
+/// `GlueClient.SetPropertyEvent` call sites (a typealias remains there).
+struct GlueSetPropertyEvent {
+    var id: [UInt8]
+    var tag: UInt8
+    var value: Data
+
+    var boolValue: Bool? {
+        ProtocolDomain.boolean(from: value)
+    }
+}
+
 /// Pure ValueTree traversal and property decoding. DeviceState and the other
 /// non-transport layers use these rules directly instead of depending on a
 /// socket client or compatibility wrappers.

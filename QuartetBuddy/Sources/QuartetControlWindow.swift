@@ -2683,6 +2683,31 @@ class IconButton: FunctionButton {
 
     override var intrinsicContentSize: NSSize { NSSize(width: 32, height: 32) }
 
+    /// The state-driven fill, kept separate from AppKit drawing so the
+    /// disabled+mixed presentation can be regression-tested without a window.
+    var fillColor: NSColor {
+        let engaged = isEngaged
+        let mixed = isMixed
+        let enabled = isEnabled
+        if !enabled && !engaged && (mixed || idleTint == nil) {
+            // An unavailable unknown icon recedes just like the other
+            // disabled toggle types; it must not look enabled.
+            return GGTheme.subduedFill
+        } else if mixed {
+            // Unknown global state stays neutral; it is not a muted ON tile.
+            return hovering ? GGTheme.hoverFill : GGTheme.idleFill
+        } else if engaged {
+            // the accent fill SURVIVES a temporary disable — e.g. Auto
+            // Gain All stays purple for the whole run while the button
+            // is non-interactive (the color reflects STATE, not hit-test)
+            return hovering ? Self.lift(accent, 0.08) : accent
+        } else if let tint = idleTint {
+            return hovering ? Self.lift(tint, 0.08) : tint
+        } else {
+            return hovering ? GGTheme.hoverFill : GGTheme.idleFill
+        }
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         let engaged = isEngaged
         let mixed = isMixed
@@ -2691,22 +2716,7 @@ class IconButton: FunctionButton {
         // radius 4 — crisper than the chips (6), so these read as small
         // utility controls, not toolbar tiles
         let path = NSBezierPath(roundedRect: rect, xRadius: 4, yRadius: 4)
-        let fill: NSColor
-        if !enabled && !engaged && !mixed && idleTint == nil {
-            fill = GGTheme.subduedFill
-        } else if mixed {
-            // Unknown global state stays neutral; it is not a muted ON tile.
-            fill = hovering ? GGTheme.hoverFill : GGTheme.idleFill
-        } else if engaged {
-            // the accent fill SURVIVES a temporary disable — e.g. Auto
-            // Gain All stays purple for the whole run while the button
-            // is non-interactive (the color reflects STATE, not hit-test)
-            fill = hovering ? Self.lift(accent, 0.08) : accent
-        } else if let tint = idleTint {
-            fill = hovering ? Self.lift(tint, 0.08) : tint
-        } else {
-            fill = hovering ? GGTheme.hoverFill : GGTheme.idleFill
-        }
+        let fill = fillColor
         fill.setFill()
         path.fill()
         let onColoredTile = engaged || (idleTint != nil && !mixed)
@@ -3669,6 +3679,9 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         } else if !insertLive {
             kind = .idle
             message = "Plug-in insert is off — loading a plug-in or changing a source turns it on"
+        } else if InsertServer.shared.tapSilent {
+            kind = .warning
+            message = "Plug-in tap is silent — check System Audio Recording permission and that audio is playing"
         } else {
             kind = .idle
             message = "Ready"
@@ -3746,12 +3759,21 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         let device = live == nil ? "not found" : "found"
         let rate = live.map { Self.rateLabel($0) } ?? "—"
         let insert = InsertServer.shared.running ? "running" : "off"
+        let tap: String
+        if !InsertServer.shared.running {
+            tap = "off"
+        } else if InsertServer.shared.tapSilent {
+            tap = "silent — check System Audio Recording permission"
+        } else {
+            tap = "live"
+        }
         return """
         Direct USB: \(usb)
         Apogee Control 2 (Glue): not used
         Core Audio device: \(device)
         Sample rate: \(rate)
         Plug-in insert: \(insert)
+        Plug-in tap: \(tap)
         """
     }
 
@@ -3782,6 +3804,30 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         feedbackPopover = popover
     }
     private var feedbackPopover: NSPopover?
+
+    // Compatibility wrappers for callers of the old controller helpers. The
+    // canonical indexed-node and whole-tree rules live in DeviceState.
+    static func mergedInputState(_ current: InputState, tree: [String: Any], index: Int) -> InputState {
+        DeviceState.mergeInputNode(current,
+                                   node: TreeDomain.findNode(in: tree, type: "hwin\(index)"))
+    }
+
+    static func mergedMonitorState(_ current: MonitorState, tree: [String: Any], output: Int) -> MonitorState {
+        guard (0..<2).contains(output) else { return current }
+        return DeviceState.mergeMonitorNode(
+            current, node: TreeDomain.findNode(in: tree, type: "hwout\(output)")).state
+    }
+
+    static func mergedTreeStates(_ tree: [String: Any],
+                                 currentInputs: [InputState],
+                                 currentMonitors: [MonitorState]) -> (
+        inputs: [InputState], monitors: [MonitorState],
+        mainGain: Double?, headphonesGain: Double?
+    ) {
+        DeviceState.mergedTreeStates(tree,
+                                     currentInputs: currentInputs,
+                                     currentMonitors: currentMonitors)
+    }
 
     /// Full-state sync from the glue tree. This is deliberately a thin wrapper:
     /// DeviceState owns the merge/commit, while this method owns window metadata.
@@ -3814,7 +3860,7 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
     /// Live setProperty side effects. The composition root applies the one
     /// canonical DeviceState reducer; this method owns Learn capture and
     /// Auto Gain observations rather than maintaining a second state path.
-    func handle(_ event: GlueClient.SetPropertyEvent) {
+    func handle(_ event: GlueSetPropertyEvent) {
         if isLearning { learnHandle(event); return }
         if AutoGainEngine.shared.isRunning {
             AutoGainEngine.shared.noteGlueEvent(id: event.id, tag: event.tag, value: event.value)
@@ -3898,7 +3944,7 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         refresh()
     }
 
-    private func learnHandle(_ event: GlueClient.SetPropertyEvent) {
+    private func learnHandle(_ event: GlueSetPropertyEvent) {
         guard !learnQueue.isEmpty else { return }
         let target = learnQueue[0]
         guard event.tag == target.tag,

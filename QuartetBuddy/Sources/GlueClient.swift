@@ -9,18 +9,9 @@ final class GlueClient: NSObject, StreamDelegate {
         case connected
     }
 
-    struct SetPropertyEvent {
-        var id: [UInt8]
-        var tag: UInt8
-        var value: Data
-
-        /// The single protocol definition of a Glue boolean event. Both the
-        /// composition root and the control window consume this value so
-        /// invalid payloads cannot become a false toggle in one layer only.
-        var boolValue: Bool? {
-            ProtocolDomain.boolean(from: value)
-        }
-    }
+    /// Legacy spelling retained for existing callers; the value itself lives
+    /// in the transport-neutral Domain layer.
+    typealias SetPropertyEvent = GlueSetPropertyEvent
 
     var onState: ((State) -> Void)?
     var onTree: (([String: Any]) -> Void)?          // parsed setEntireTree
@@ -291,5 +282,41 @@ final class GlueClient: NSObject, StreamDelegate {
         } catch {
             return nil
         }
+    }
+}
+
+// MARK: - Tree helpers
+
+/// Compatibility wrappers for the pure tree rules in `TreeDomain`. Keeping
+/// these names avoids changing existing callers while ensuring there is only
+/// one traversal/property-decoding implementation.
+extension GlueClient {
+
+    static func findNode(in node: [String: Any], type: String) -> [String: Any]? {
+        TreeDomain.findNode(in: node, type: type)
+    }
+
+    static func quartetSerial(in node: [String: Any]) -> String? {
+        TreeDomain.quartetSerial(in: node)
+    }
+
+    static func doubleProp(_ node: [String: Any]?, _ name: String) -> Double? {
+        TreeDomain.doubleProp(node, name)
+    }
+
+    static func intProp(_ node: [String: Any]?, _ name: String) -> Int? {
+        TreeDomain.intProp(node, name)
+    }
+
+    static func boolProp(_ node: [String: Any]?, _ name: String) -> Bool? {
+        TreeDomain.boolProp(node, name)
+    }
+
+    static func boolIn(_ props: [String: Any], _ name: String) -> Bool? {
+        TreeDomain.boolIn(props, name)
+    }
+
+    static func intIn(_ props: [String: Any], _ name: String) -> Int? {
+        TreeDomain.intIn(props, name)
     }
 }

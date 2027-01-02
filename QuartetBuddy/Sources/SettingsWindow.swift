@@ -1,6 +1,36 @@
 import AppKit
 import ServiceManagement
 
+/// A checkbox that can display an unknown reading without AppKit's
+/// off → mixed → on click cycle. Programmatic `.mixed` remains supported;
+/// user intent always toggles between `.off` and `.on` and sends the action.
+final class TouchscreenCheckbox: NSButton {
+    private func toggleAndSendAction() {
+        guard isEnabled else { return }
+        state = state == .on ? .off : .on
+        _ = sendAction(action, to: target)
+    }
+
+    override func performClick(_ sender: Any?) {
+        toggleAndSendAction()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
+        // Track a press-and-release inside just like the custom function
+        // buttons. Bypassing the cell is intentional: its tri-state nextState
+        // would otherwise turn the first click on an unknown checkbox mixed.
+        while true {
+            guard let ev = window?.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) else { return }
+            if ev.type == .leftMouseUp {
+                let point = convert(ev.locationInWindow, from: nil)
+                if bounds.contains(point) { toggleAndSendAction() }
+                return
+            }
+        }
+    }
+}
+
 /// "Quartet Buddy Settings" — a sidebar shell with one pane per area,
 /// organized by ownership (app vs. hardware vs. audio feature):
 ///
@@ -976,7 +1006,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
     /// Touchscreen checkboxes must be able to represent an unknown reading;
     /// AppKit otherwise coerces `.mixed` to `.on` when this is not enabled.
     static func makeTouchscreenCheckbox(title: String, target: AnyObject?, action: Selector?) -> NSButton {
-        let check = NSButton(checkboxWithTitle: title, target: target, action: action)
+        let check = TouchscreenCheckbox(checkboxWithTitle: title, target: target, action: action)
         check.allowsMixedState = true
         return check
     }

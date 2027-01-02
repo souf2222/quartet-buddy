@@ -195,20 +195,12 @@ enum GlueProtocol {
     /// remain unknown rather than becoming a zero or a truncated number.
     static func double(from data: Data) -> Double? {
         guard data.count >= 8 else { return nil }
-        var value: UInt64 = 0
-        for i in stride(from: 7, through: 0, by: -1) {
-            value = (value << 8) | UInt64(data[data.index(data.startIndex, offsetBy: i)])
-        }
-        return Double(bitPattern: value)
+        return Double(bitPattern: data.readLE(at: data.startIndex))
     }
 
     static func int32(from data: Data) -> Int32? {
         guard data.count >= 4 else { return nil }
-        var value: UInt32 = 0
-        for i in stride(from: 3, through: 0, by: -1) {
-            value = (value << 8) | UInt32(data[data.index(data.startIndex, offsetBy: i)])
-        }
-        return Int32(bitPattern: value)
+        return Int32(bitPattern: data.readLE(at: data.startIndex))
     }
 }
 
