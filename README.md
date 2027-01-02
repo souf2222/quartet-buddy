@@ -93,10 +93,15 @@ no prompts.
 git clone https://github.com/souf2222/quartet-buddy.git
 cd quartet-buddy/QuartetBuddy
 ./build.sh          # builds "Quartet Buddy.app", signs, restarts the running app
+./Tests/run.sh      # hardware-free protocol/state regression tests
+./build.sh --no-launch  # compile/sign without restarting the app
 ```
 
 The script relaunches the app automatically, so every rebuild goes live
-immediately. The app lives in `build/Quartet Buddy.app`.
+immediately. The app lives in `build/Quartet Buddy.app`. `Tests/run.sh`
+compiles the same `Sources/sources.txt` manifest as the app and needs no
+Quartet hardware; use `--no-launch` when checking a build without disrupting
+a running session.
 
 **No permissions needed.** The app never intercepts media keys and needs no
 TCC grants (no Input Monitoring, no prompts, nothing to re-grant after
@@ -123,7 +128,7 @@ the app re-registers itself automatically on the next launch.
   window's **Outputs & Routing** section.
 - **New Quartet:** plug it in and it just works — no setup wizard and
   nothing to capture. Path-ids are computed from the device serial using
-  a Java31 string hash (`PathIds` in `AppDelegate.swift`; see
+  a Java31 string hash (`PathIds` in `QuartetBuddy/Sources/PathIds.swift`; see
   [`docs/protocol-notes.md`](docs/protocol-notes.md)), so every Quartet
   works out of the box.
 - **Talkback:** *Turn Talkback On* to test, then record the *Talkback Hotkey*
@@ -234,7 +239,8 @@ docs/protocol-notes.md       complete wire protocol spec
 docs/captures/               sample tree dump from the live device
 tools/                       RE toolchain (capture analyzer, probes, id watcher,
                              write tests — the scripts that cracked the protocol)
-QuartetBuddy/Sources/        the Swift app
+QuartetBuddy/Sources/        the Swift app (sources.txt is the shared build/test manifest)
+QuartetBuddy/Tests/          hardware-free regression tests; run ./Tests/run.sh
 QuartetBuddy/assets/         Apogee logo
 QuartetBuddy/build.sh        build + sign + bundle
 ```
@@ -254,8 +260,12 @@ QuartetBuddy/build.sh        build + sign + bundle
 - **MIDI learn finds nothing** — the keyboard must be plugged into the
   Quartet's MIDI port (CoreMIDI source named "Quartet"); it won't see USB
   keyboards connected directly to the Mac.
-- **Talkback does nothing audible** — the TalkbackHelper needs a valid
-  source/destination configured in Apogee Control 2's Talkback settings.
+- **Talkback does nothing audible** — choose a source and channel in
+  Settings ▸ Talkback. Standalone mode stores the app-side input and writes
+  the decoded mixer/routing registers directly; with Glue connected, source
+  selection uses the helper-app properties. Apogee Control 2 settings are
+  not required. Check the debug log for the selected source and routing
+  writes if the audible path still fails.
 
 ## Notes & limitations
 

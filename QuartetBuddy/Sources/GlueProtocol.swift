@@ -21,6 +21,13 @@ enum GlueProtocol {
 
     static let juceMagic: UInt32 = 0xF2B49E2C
     static let candidatePorts: [UInt16] = [53435, 61367, 4677, 24110, 36218, 18140, 6414]
+    static let maxFrameBytes = 64 * 1024 * 1024
+
+    /// A VTS payload needs at least byte0 + one size byte + key + checksum.
+    /// Larger lengths are not trustworthy input and must trigger resync.
+    static func isValidFrameLength(_ length: Int) -> Bool {
+        length >= 4 && length <= maxFrameBytes
+    }
 
     // MARK: checksum fold
 
@@ -78,6 +85,35 @@ enum GlueProtocol {
         let checksumOK: Bool
     }
 
+    /// The total record length declared by a VTS header. `nil` means the
+    /// header is truncated or has an invalid size mask; callers can use this
+    /// to distinguish a corrupt JUCE length before the whole frame arrives.
+    static func recordLength(in data: Data) -> Int? {
+        guard data.count >= 3 else { return nil }
+        let b0 = data[data.startIndex]
+        let sizeLen: Int
+        switch b0 & 0xC0 {
+        case 0x00: sizeLen = 1
+        case 0x40: sizeLen = 2
+        case 0x80: sizeLen = 4
+        default: return nil
+        }
+        guard data.count >= 2 + sizeLen else { return nil }
+        var size: UInt32 = 0
+        for i in stride(from: sizeLen - 1, through: 0, by: -1) {
+            size = (size << 8) | UInt32(data[data.startIndex + 1 + i])
+        }
+        return 1 + sizeLen + 1 + Int(size) + 1
+    }
+
+    /// Whether the record's size mask is one of the three defined encodings.
+    /// This is separate from `recordLength` so a truncated valid header is not
+    /// mistaken for a corrupt one while a partial frame is still arriving.
+    static func recordHeaderMaskIsValid(_ data: Data) -> Bool {
+        guard let b0 = data.first else { return false }
+        return b0 & 0xC0 != 0xC0
+    }
+
     /// Decode one record from `data` starting at offset 0. Returns record + bytes consumed.
     static func decodeOne(_ data: Data) -> (ParsedRecord, Int)? {
         guard data.count >= 3 else { return nil }
@@ -115,6 +151,16 @@ enum GlueProtocol {
                              flag: flag,
                              data: Data(body),
                              checksumOK: expectKey == keybyte && expectChk == chk), total)
+    }
+
+    /// Decode exactly one complete, checksum-valid record. A valid record
+    /// followed by trailing bytes is not a complete frame: the declared JUCE
+    /// payload must be consumed exactly, not partially accepted.
+    static func decodeExact(_ data: Data) -> ParsedRecord? {
+        guard let decoded = decodeOne(data),
+              decoded.1 == data.count,
+              decoded.0.checksumOK else { return nil }
+        return decoded.0
     }
 
     // MARK: JUCE frame
@@ -297,21 +343,27 @@ final class JuceStreamReader {
 extension Data {
     /// Inflate a raw DEFLATE stream (Apple's Compression framework).
     func inflatedRaw() -> Data? {
-        var out = Data()
-        let result = withUnsafeBytes { (inPtr: UnsafeRawBufferPointer) -> Bool in
-            guard let src = inPtr.baseAddress, inPtr.count > 0 else { return false }
+        withUnsafeBytes { (inPtr: UnsafeRawBufferPointer) -> Data? in
+            guard let src = inPtr.baseAddress, inPtr.count > 0 else { return nil }
             var bufferSize = 1 << 18
             for _ in 0..<16 {  // grow if needed
                 let dst = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
                 defer { dst.deallocate() }
                 let written = compression_decode_buffer(dst, bufferSize, src, inPtr.count, nil, COMPRESSION_ZLIB)
-                if written == 0 { return out.isEmpty ? false : true }
-                out.append(dst, count: written)
-                if written < bufferSize { return true }
+                if written == 0 { return nil }
+                if written < bufferSize {
+                    // A short write means the complete stream fit in this
+                    // buffer. Return only this attempt's output.
+                    var out = Data()
+                    out.append(dst, count: written)
+                    return out
+                }
+                // A full buffer may be either an exact fit or a truncated
+                // stream. Retry from the ORIGINAL input with more space;
+                // never append partial output from an earlier attempt.
                 bufferSize *= 2
             }
-            return false
+            return nil
         }
-        return result ? out : nil
     }
 }

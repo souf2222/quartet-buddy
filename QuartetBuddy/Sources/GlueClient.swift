@@ -13,6 +13,13 @@ final class GlueClient: NSObject, StreamDelegate {
         var id: [UInt8]
         var tag: UInt8
         var value: Data
+
+        /// The single protocol definition of a Glue boolean event. Both the
+        /// composition root and the control window consume this value so
+        /// invalid payloads cannot become a false toggle in one layer only.
+        var boolValue: Bool? {
+            ProtocolDomain.boolean(from: value)
+        }
     }
 
     var onState: ((State) -> Void)?
@@ -26,26 +33,38 @@ final class GlueClient: NSObject, StreamDelegate {
     private var inputStream: InputStream?
     private var outputStream: OutputStream?
     private var inBuffer = Data()
-    private let queue = DispatchQueue(label: "quartetbuddy.glue")
+    private var frameParser = GlueFrameParser()
     private(set) var state: State = .disconnected
+
+    // Thread ownership: ALL transport state, stream references, buffers, and
+    // socket I/O are owned by the main thread. Connection methods marshal to
+    // main, stream delegates are scheduled on main (and re-marshal defensively),
+    // and send(_:) synchronously marshals from other threads so its Boolean
+    // result describes the actual write rather than a queued intent.
+    // INVARIANT: no thread that the main thread waits on may call send(_:).
+    // A main → foreign-thread sync wait combined with send's foreign → main
+    // sync wait would deadlock; callers must use asynchronous main dispatch
+    // for that dependency instead.
 
     // MARK: connection
 
     func connect() {
-        queue.async { [weak self] in
-            guard self != nil else { return }
-            self!.setState(.connecting)
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.setState(.connecting)
             for port in GlueProtocol.candidatePorts {
-                if let (inp, out) = self!.openSocket(port: port) {
-                    self!.inputStream = inp
-                    self!.outputStream = out
-                    inp.delegate = self!
-                    out.delegate = self!
+                if let (inp, out) = self.openSocket(port: port) {
+                    self.inputStream = inp
+                    self.outputStream = out
+                    inp.delegate = self
+                    out.delegate = self
                     inp.schedule(in: .main, forMode: .default)
                     out.schedule(in: .main, forMode: .default)
                     inp.open()
                     out.open()
-                    self!.treeRequested = false
+                    self.treeRequested = false
+                    self.inBuffer.removeAll()
+                    self.frameParser.reset()
                     // Do NOT claim .connected yet: Stream.getStreamsToHost
                     // hands back streams even when the port is refused — the
                     // failure only surfaces later (the streams error out, or
@@ -61,14 +80,14 @@ final class GlueClient: NSObject, StreamDelegate {
                     return
                 }
             }
-            self!.setState(.disconnected)
+            self.setState(.disconnected)
         }
     }
 
     /// Ask the daemon for a fresh full-tree sync — e.g. after the Quartet was
     /// (re)plugged and the hardware state may have changed while away.
     func requestTree() {
-        queue.async { [weak self] in
+        DispatchQueue.main.async { [weak self] in
             guard let self, self.outputStream != nil, self.state == .connected else { return }
             self.send(GlueProtocol.encode(VTSRecord(type: VTSType.getEntireTree.rawValue,
                                                     flag: true, data: Data())))
@@ -76,16 +95,17 @@ final class GlueClient: NSObject, StreamDelegate {
     }
 
     func disconnect() {
-        queue.async { [weak self] in
-            guard self != nil else { return }
-            self!.inputStream?.close()
-            self!.outputStream?.close()
-            self!.inputStream = nil
-            self!.outputStream = nil
-            self!.inBuffer.removeAll()
-            self!.treeRequested = false
-            self!.sawMeter = false
-            self!.setState(.disconnected)
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.inputStream?.close()
+            self.outputStream?.close()
+            self.inputStream = nil
+            self.outputStream = nil
+            self.inBuffer.removeAll()
+            self.frameParser.reset()
+            self.treeRequested = false
+            self.sawMeter = false
+            self.setState(.disconnected)
         }
     }
 
@@ -105,65 +125,82 @@ final class GlueClient: NSObject, StreamDelegate {
 
     // MARK: sending
 
-    func send(_ record: VTSRecord) {
+    @discardableResult
+    func send(_ record: VTSRecord) -> Bool {
         send(GlueProtocol.encode(record))
     }
 
-    func send(_ payload: Data) {
-        queue.async { [weak self] in
-            guard let self, let out = self.outputStream else { return }
-            let frame = GlueProtocol.wrapJuce(payload)
-            frame.withUnsafeBytes { (ptr: UnsafeRawBufferPointer) in
-                let n = out.write(ptr.bindMemory(to: UInt8.self).baseAddress!, maxLength: frame.count)
-                if n < 0 {
-                    QBLog.log("glue: WRITE FAILED: \(out.streamError?.localizedDescription ?? "?")")
-                    // A dead socket must stop pretending: the transport
-                    // selection (AppDelegate.writeGain) checks `state`, and a
-                    // zombie .connected sent every volume write into the void
-                    // while the mirror kept adopting levels the card never
-                    // got ("WRITE FAILED: Connection refused" in the Nov 13
-                    // log). Flip to .disconnected: the next writes fall back
-                    // to direct-USB and the reconnect timer re-syncs from a
-                    // fresh tree (applyTree re-reads the real faders).
-                    self.setState(.disconnected)
-                }
-            }
+    @discardableResult
+    func send(_ payload: Data) -> Bool {
+        guard !Thread.isMainThread else { return sendOnMain(payload) }
+        var result = false
+        DispatchQueue.main.sync { result = sendOnMain(payload) }
+        return result
+    }
+
+    /// Must run on the main thread; see the ownership note above.
+    private func sendOnMain(_ payload: Data) -> Bool {
+        guard let out = outputStream, state == .connected else { return false }
+        let frame = GlueProtocol.wrapJuce(payload)
+        var written = -1
+        frame.withUnsafeBytes { (ptr: UnsafeRawBufferPointer) in
+            guard let address = ptr.bindMemory(to: UInt8.self).baseAddress else { return }
+            written = out.write(address, maxLength: frame.count)
         }
+        if written != frame.count {
+            QBLog.log("glue: WRITE FAILED: \(out.streamError?.localizedDescription ?? "?") (written \(written)/\(frame.count))")
+            // A dead socket must stop pretending: the transport selection
+            // checks `state`, and a zombie .connected sent every write into
+            // the void while the mirror adopted levels the card never got.
+            setState(.disconnected)
+            return false
+        }
+        return true
     }
 
     /// Send a setProperty (double) for a known path-id.
-    func setDouble(id: [UInt8], _ value: Double) {
+    @discardableResult
+    func setDouble(id: [UInt8], _ value: Double) -> Bool {
         var v = Data()
         withUnsafeBytes(of: value.bitPattern) { v.append(contentsOf: $0) }
-        send(VTSRecord(type: VTSType.setProperty.rawValue, flag: false,
-                      data: GlueProtocol.setPropertyData(id: id, tag: .double, value: v)))
+        return send(VTSRecord(type: VTSType.setProperty.rawValue, flag: false,
+                              data: GlueProtocol.setPropertyData(id: id, tag: .double, value: v)))
     }
 
-    func setBool(id: [UInt8], _ value: Bool) {
-        send(VTSRecord(type: VTSType.setProperty.rawValue, flag: false,
-                      data: GlueProtocol.setPropertyData(id: id, tag: .bool, value: Data([value ? 1 : 0]))))
+    @discardableResult
+    func setBool(id: [UInt8], _ value: Bool) -> Bool {
+        return send(VTSRecord(type: VTSType.setProperty.rawValue, flag: false,
+                              data: GlueProtocol.setPropertyData(id: id, tag: .bool, value: Data([value ? 1 : 0]))))
     }
 
-    func setInt(id: [UInt8], _ value: Int32) {
+    @discardableResult
+    func setInt(id: [UInt8], _ value: Int32) -> Bool {
         var v = Data()
         withUnsafeBytes(of: value) { v.append(contentsOf: $0) }
-        send(VTSRecord(type: VTSType.setProperty.rawValue, flag: false,
-                      data: GlueProtocol.setPropertyData(id: id, tag: .int32, value: v)))
+        return send(VTSRecord(type: VTSType.setProperty.rawValue, flag: false,
+                              data: GlueProtocol.setPropertyData(id: id, tag: .int32, value: v)))
     }
 
     /// Send a setProperty (string) — var-tag 5, raw UTF-8 bytes + NUL
     /// terminator (protocol-notes.md: "var-tags: … 5=string(NUL-term)"). Used
     /// by renaming (dev/hwin/hwout `name`) and talkback source selection.
-    func setString(id: [UInt8], _ value: String) {
+    @discardableResult
+    func setString(id: [UInt8], _ value: String) -> Bool {
         var v = Data(value.utf8)
         v.append(0)
-        send(VTSRecord(type: VTSType.setProperty.rawValue, flag: false,
-                      data: GlueProtocol.setPropertyData(id: id, tag: .string, value: v)))
+        return send(VTSRecord(type: VTSType.setProperty.rawValue, flag: false,
+                              data: GlueProtocol.setPropertyData(id: id, tag: .string, value: v)))
     }
 
     // MARK: receiving
 
     func stream(_ aStream: Stream, handle eventCode: Stream.Event) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in
+                self?.stream(aStream, handle: eventCode)
+            }
+            return
+        }
         switch eventCode {
         case .hasSpaceAvailable:
             // first moment the socket is actually writable: claim the
@@ -199,37 +236,21 @@ final class GlueClient: NSObject, StreamDelegate {
     }
 
     private func processBuffer() {
-        // Parse + consume in batches: advance a cursor through the buffer and
-        // trim once at the end — the meter stream sends ~20 frames/s, so one
-        // memmove per drain beats one per frame.
-        var consumed = 0
-        while inBuffer.count - consumed >= 8 {
-            let base = inBuffer.index(inBuffer.startIndex, offsetBy: consumed)
-            let magic: UInt32 = inBuffer.readLE(at: base)
-            guard magic == GlueProtocol.juceMagic else {
-                consumed += 1          // resync byte-by-byte
-                continue
-            }
-            let lenRaw: UInt32 = inBuffer.readLE(at: inBuffer.index(base, offsetBy: 4))
-            let len = Int(lenRaw)
-            guard len <= 64 * 1024 * 1024, inBuffer.count - consumed >= 8 + len else { break }
-            // skip the 8-byte JUCE header (magic + length) — the record starts after it
-            let bodyStart = inBuffer.index(base, offsetBy: 8)
-            let payload = inBuffer.subdata(
-                in: bodyStart..<inBuffer.index(base, offsetBy: 8 + len))
-            consumed += 8 + len
-            handleFrame(payload)
-        }
-        if consumed > 0 {
-            inBuffer.removeFirst(consumed)
-        }
+        // The pure parser owns resynchronization and checksum gating. It
+        // returns only complete valid payloads and leaves any partial frame
+        // (or garbage tail) in the buffer for the next stream read.
+        let result = frameParser.parseAvailable(inBuffer)
+        for payload in result.frames { handleFrame(payload) }
+        inBuffer = result.remaining
     }
 
     private var sawMeter = false
 
     private func handleFrame(_ payload: Data) {
-        guard let (record, _) = GlueProtocol.decodeOne(payload) else {
-            QBLog.log("glue: frame decode failed (\(payload.count) bytes)")
+        // A frame must contain exactly one complete, checksum-valid record.
+        // Trailing bytes or a partially decoded record never reach handlers.
+        guard let record = GlueProtocol.decodeExact(payload) else {
+            QBLog.log("glue: frame decode/exact-length/checksum failed (\(payload.count) bytes) — frame dropped")
             return
         }
         if record.type == VTSType.meterData.rawValue {
@@ -275,49 +296,36 @@ final class GlueClient: NSObject, StreamDelegate {
 
 // MARK: - Tree helpers
 
+/// Compatibility wrappers for the pure tree rules in `TreeDomain`. Keeping
+/// these names avoids changing existing callers while ensuring there is only
+/// one traversal/property-decoding implementation.
 extension GlueClient {
 
     static func findNode(in node: [String: Any], type: String) -> [String: Any]? {
-        if node["type"] as? String == type { return node }
-        for c in node["children"] as? [[String: Any]] ?? [] {
-            if let r = findNode(in: c, type: type) { return r }
-        }
-        return nil
+        TreeDomain.findNode(in: node, type: type)
     }
 
-    /// The connected Quartet's serial: the device node's `type` (e.g.
-    /// "quartet1528B15CEE547FA"). Path-ids are hashed per-serial, so the
-    /// serial selects the PathIds table — see PathIds.select.
     static func quartetSerial(in node: [String: Any]) -> String? {
-        if let t = node["type"] as? String, t.hasPrefix("quartet") { return t }
-        for c in node["children"] as? [[String: Any]] ?? [] {
-            if let r = quartetSerial(in: c) { return r }
-        }
-        return nil
+        TreeDomain.quartetSerial(in: node)
     }
 
-    // Tree props arrive as the JUCE var types the reader decodes: doubles
-    // as Double, ints as Int32, bools as Bool. A plain `as? Int` silently
-    // fails on Int32 (and on Bool) — always nil — which made every int-ish
-    // property (mute/dim/sum/phantom/…) read as unknown from the tree and
-    // then "snap back" on the next tree poll. Go through NSNumber instead.
     static func doubleProp(_ node: [String: Any]?, _ name: String) -> Double? {
-        let v = (node?["props"] as? [String: Any])?[name]
-        return (v as? Double) ?? (v as? NSNumber)?.doubleValue
+        TreeDomain.doubleProp(node, name)
     }
 
     static func intProp(_ node: [String: Any]?, _ name: String) -> Int? {
-        guard let props = (node?["props"] as? [String: Any]) else { return nil }
-        return intIn(props, name)
+        TreeDomain.intProp(node, name)
     }
 
-    /// Over a raw props dictionary (no node wrapper) — handles bool-typed,
-    /// int-typed and string-stored numeric tree props.
+    static func boolProp(_ node: [String: Any]?, _ name: String) -> Bool? {
+        TreeDomain.boolProp(node, name)
+    }
+
+    static func boolIn(_ props: [String: Any], _ name: String) -> Bool? {
+        TreeDomain.boolIn(props, name)
+    }
+
     static func intIn(_ props: [String: Any], _ name: String) -> Int? {
-        guard let v = props[name] else { return nil }
-        if let b = v as? Bool { return b ? 1 : 0 }
-        if let i = v as? Int { return i }
-        if let s = v as? String { return Int(s) }
-        return (v as? NSNumber)?.intValue
+        TreeDomain.intIn(props, name)
     }
 }

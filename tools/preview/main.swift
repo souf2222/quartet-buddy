@@ -77,7 +77,7 @@ render(outPrefix + "-disconnected.png")
 
 // 2 — CONNECTED: a live tree, live values, the sample rate known.
 PathIds.select(serial: serial)
-controller.isGlueConnected = { true }
+controller.isDeviceUsable = { true }
 controller.onSeedTree = { tree }
 controller.updateTree(tree)
 // the four trims in every arc state: unity, attenuation, boost, deep cut

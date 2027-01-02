@@ -2872,11 +2872,12 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
 
     // MARK: plumbing (set by AppDelegate)
 
-    var onWriteDouble: (([UInt8], Double) -> Void)?
-    var onWriteBool: (([UInt8], Bool) -> Void)?
-    var onWriteInt: (([UInt8], Int32) -> Void)?
+    var onWriteDouble: (([UInt8], Double) -> Bool)?
     var onRequestTree: (() -> Void)?
-    var isGlueConnected: (() -> Bool)?
+    var isDeviceUsable: (() -> Bool)?
+    /// True only for the Glue transport, whose SetPropertyEvent stream Learn
+    /// consumes. Direct USB has no such event stream and cannot start Learn.
+    var isGlueTransport: (() -> Bool)?
     /// Nov 26: the Quartet's USB presence INDEPENDENT of usability — the
     /// footer distinguishes "not on the bus" (unavailable) from "on the bus
     /// but the control plane is not answering yet" (starting up).
@@ -2889,26 +2890,22 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
     /// 11.6 offline state: a direct device read for an input —
     /// (input index, bRequest) → the 1-byte value (nil = the read failed).
     var readInputDirect: ((Int, UInt8) -> UInt8?)?
-    /// True when the device is owned by the app's own USB session (the glue
-    /// offline) — the controls work without captured path-ids then.
-    var isDirectMode: (() -> Bool)?
-    /// 11.6 offline: the +48V write (bRequest 0x15, wIndex = the input).
-    var onDirectPhantom: ((Int, Bool) -> Bool)?
-    /// 11.7: the per-input flag writes (0x11 = softLimit, 0x13 = polarity).
-    var onDirectInputFlag: ((UInt8, Int, Bool) -> Bool)?
-    /// The per-OUTPUT flag writes for direct mode — 0x40 = dim, 0x46 = sum,
-    /// wIndex = the monitor slot (0 speakers, 1 headphones). The DIM/∑
-    /// toggles have no glue path-ids without the tree's serial (the device
-    /// exposes no USB serial, so the offline table can't compute them) —
-    /// in direct mode these registers ARE the control, the same ones the
-    /// sweep reads for the state display.
-    var onDirectOutputFlag: ((UInt8, Int, Bool) -> Bool)?
-    /// 11.6 offline: write an input's preamp gain straight to the device
-    /// (bRequest 0x34, wIndex = the input, |dB| byte). Returns false on failure.
-    var onDirectInputGain: ((Int, Double) -> Bool)?
-    /// 11.6 offline: write an input's mode (the app enum 1/2/3/4) straight
-    /// to the device (bRequest 0x36, wIndex = the input).
-    var onDirectInputType: ((Int, Int32) -> Bool)?
+    /// AppDelegate's transport policy, used only to decide whether the direct
+    /// read sweep should run. Write transport selection is owned by the
+    /// result-returning callbacks below, never recomputed here.
+    var usesDirectTransport: (() -> Bool)?
+    /// Write any input flag (including phantom register 0x15) through
+    /// AppDelegate's selected transport. The callback returns false when no
+    /// honest transport/write applies.
+    var onInputFlag: ((UInt8, Int, Bool) -> Bool)?
+    /// Output flag write through the same transport owner (mute/dim/sum).
+    var onOutputFlag: ((UInt8, Int, Bool) -> Bool)?
+    /// Write an input's ACTIVE-mode preamp gain. AppDelegate selects Glue or
+    /// direct USB; the controller supplies the validated InputMode, not a
+    /// transport decision. Returns false on failure or unavailable transport.
+    var onInputGain: ((Int, Double, InputMode) -> Bool)?
+    /// Write an input mode through AppDelegate's selected transport.
+    var onInputType: ((Int, InputMode) -> Bool)?
     /// 11.7 CRASH FIX: ONE serial queue owns ALL device reads — the timer
     /// tick, the empty-state path and any other sweep land here and run
     /// strictly one at a time. (The old in-flight flag was itself read from
@@ -2943,9 +2940,10 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
 
     /// 11.7: one async read sweep — the INPUT registers (0x34 gain, 0x16
     /// type, 0x15 48V, 0x11 SL, 0x13 Ø ×4 inputs) AND the OUTPUT registers
-    /// (0x33 gain, 0x35 mute, 0x40 dim, 0x46 sum ×2 monitors). The reads run
-    /// CONCURRENTLY (~0.3 s total instead of ~2 s sequential) so hardware
-    /// changes track nearly live.
+    /// (0x33 gain, 0x35 mute, 0x40 dim, 0x46 sum ×2 monitors). Every transfer
+    /// is serialized on `deviceReadQueue` (one at a time, typically ~10 ms
+    /// each): the hot set takes about 0.3 s, while the adaptive idle/burst
+    /// cadence is 0.5 s / 0.1 s. There is no concurrent USB sweep.
     /// The adaptive poll's clock: the burst window + the last sweep time.
     /// Idle = one sweep per 0.5 s; a detected change = 0.1 s bursts for
     /// 1.5 s (tracking fingers), then the decay back.
@@ -2955,6 +2953,12 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
     /// 11.7: the HID reports push — the device says something changed,
     /// the sweep fires instantly (the force = the gate skipped).
     func triggerDeviceSweep() {
+        // HID callbacks can arrive off main. Marshal before taking the main-
+        // confined state/transport snapshots used by the sweep.
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.triggerDeviceSweep() }
+            return
+        }
         readInputsFromDevice(force: true)
     }
 
@@ -2962,7 +2966,12 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
     private var sweepTick = 0
 
     private func readInputsFromDevice(force: Bool = false) {
-        guard readInputDirect != nil else { return }
+        // Snapshot the callback and transport eligibility on main before any
+        // background work. The background closure must not re-read GlueClient
+        // or DirectUSBClient session state (both are main-thread owned).
+        guard let read = readInputDirect else { return }
+        let directEligible = usesDirectTransport?() == true
+        guard directEligible else { return }
         // Nov 26 v5 THE ZERO-ADOPTION GUARD: during the power-on boot
         // window the device answers every register with 0x00 — a sweep
         // here would overwrite the UI's real values with zeros (the
@@ -2970,49 +2979,58 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         // gainKnown (the mirror's accepted read / the glue tree) is the
         // state-readiness signal; before it, sweeping is pointless anyway.
         guard isStateKnown?() != false else { return }
+
+        // DeviceState is main-confined. Snapshot the modes before entering
+        // the utility queue; never read the shared array off main.
+        let refLevels = inputs.map { $0.refLevel }
         deviceReadQueue.async { [weak self] in
-        // 11.7 SPLIT SWEEP: the HOT registers (the gains — the encoder's
-        // usual target) on every sweep = 6 reads ≈ 60 ms; the COLD (the
-        // types, 48V, SL, Ø, mutes, dims) every 8th sweep or on force.
-        // (The 0x14 bitmap = NOT a change map — all-zero even during
-        // hardware changes; the 0x29 gate = dropped with it.)
-        self?.sweepTick += 1
-        var reads = [(Int, UInt8)]()
-        for i in 0..<4 { reads.append((i, 0x34)) }
-        reads.append((100, 0x33)); reads.append((101, 0x33))
-        if force || self!.sweepTick % 8 == 0 {
-            for i in 0..<4 {
-                reads.append((i, 0x16)); reads.append((i, 0x15))
-                reads.append((i, 0x11)); reads.append((i, 0x13))
-                reads.append((i, 0x44))
+            guard let self, directEligible else { return }
+            // 11.7 SPLIT SWEEP: the HOT registers (the gains — the encoder's
+            // usual target) on every sweep = 6 reads ≈ 60 ms; the COLD (the
+            // types, 48V, SL, Ø, mutes, dims) every 8th sweep or on force.
+            self.sweepTick += 1
+            var reads = [(Int, UInt8)]()
+            for (i, mode) in refLevels.enumerated() {
+                // Poll only the ACTIVE preamp register. Line modes have no
+                // preamp register; an unknown mode reads both so the later
+                // type read can resolve it without a Mic fallback.
+                if let mode {
+                    if let register = mode.gainRegister { reads.append((i, register)) }
+                } else {
+                    reads.append((i, 0x34)); reads.append((i, 0x3e))
+                }
             }
-            reads.append((100, 0x35)); reads.append((101, 0x35))
-            reads.append((100, 0x40)); reads.append((101, 0x40))
-            reads.append((100, 0x46)); reads.append((101, 0x46))
-        }
-        // 11.7 CRASH FIX: the concurrent __send calls on one IOUSBHostDevice
-        // race the device object (EXC_BAD_ACCESS on a hardware gain change).
-        // Sequential reads: each SUCCESSFUL read = ~10 ms, so 28 registers
-        // ≈ 0.3 s — the same speed, safely serialized.
-        DispatchQueue.global(qos: .utility).async { [weak self] in
+            reads.append((100, 0x33)); reads.append((101, 0x33))
+            if force || self.sweepTick % 8 == 0 {
+                for i in 0..<4 {
+                    reads.append((i, 0x16)); reads.append((i, 0x15))
+                    reads.append((i, 0x11)); reads.append((i, 0x13))
+                    reads.append((i, 0x44))
+                }
+                reads.append((100, 0x35)); reads.append((101, 0x35))
+                reads.append((100, 0x40)); reads.append((101, 0x40))
+                reads.append((100, 0x46)); reads.append((101, 0x46))
+            }
+            // Every transfer stays on this one serial queue. The previous
+            // nested global queue could overlap with another sweep.
             var values = [(Int, UInt8, UInt8)]()
             for (idx, bReq) in reads {
-                if let v = self?.readInputDirect?(idx, bReq) {
+                if let v = read(idx, bReq) {
                     values.append((idx, bReq, v))
                 }
             }
             DispatchQueue.main.async { [weak self] in
-                let changed = self?.applyInputReadBacks(values) ?? false
-                guard changed else { return }   // the idle sweeps don't repaint
+                guard let self else { return }
+                let changed = self.applyInputReadBacks(values)
+                guard changed else { return }   // idle sweeps don't repaint
                 // a detected change arms the burst: the 0.1 s tick sweeps
                 // for 1.5 s after this one (fingers on the knob!), then
                 // the idle gate takes over again
-                self?.fastPollUntil = Date().addingTimeInterval(1.5)
-                self?.suppressActions = true
-                self?.refresh()
-                self?.suppressActions = false
+                self.fastPollUntil = Date().addingTimeInterval(1.5)
+                self.suppressActions = true
+                self.refresh()
+                self.suppressActions = false
             }
-        }
         }
     }
 
@@ -3022,85 +3040,71 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
     /// idle sweeps don't repaint the whole window at 10 Hz.
     @discardableResult
     private func applyInputReadBacks(_ values: [(Int, UInt8, UInt8)]) -> Bool {
-        var anyChanged = false
+        var nextInputs = inputs
+        var nextMonitors = monitors
+        var gainChanges: [(Int, Double)] = []
+        var flagChanges: [(Int, UInt8, Bool)] = []
         for (i, bReq, v) in values {
             if i >= 100 {
                 // 11.7: the OUTPUT registers (i-100 = the monitor slot 0/1)
                 let o = i - 100
-                guard o < monitors.count else { continue }
-                // THE CHANGE-ONLY GUARD: apply only when the value DIFFERS
-                // from the app's known state (a hardware change). The stale
-                // sweep values (read 0.3 s ago, before the user's keys/drag)
-                // must never echo back — they were reverting the OS volume
-                // binding's changes mid-flight.
+                guard o < nextMonitors.count else { continue }
+                let previous = nextMonitors[o]
+                var updated = previous
+                // The pure output rule validates gains and 0/1 flags and
+                // applies only real changes; stale sweep values cannot echo
+                // back over a newer user write.
+                guard updated.applyDirectRead(bReq, v) else { continue }
+                nextMonitors[o] = updated
                 switch bReq {
                 case 0x33:
-                    let db = -Double(v)
-                    if monitors[o].gain != db { monitors[o].gain = db; anyChanged = true; onMonitorGain?(o, db) }
+                    if previous.gain != updated.gain, let db = updated.gain {
+                        gainChanges.append((o, db))
+                    }
                 case 0x35:
-                    let m = (v != 0)
-                    if monitors[o].mute != m { monitors[o].mute = m; anyChanged = true; onMonitorFlag?(o, 0x35, m) }
+                    if previous.mute != updated.mute, let value = updated.mute {
+                        flagChanges.append((o, bReq, value))
+                    }
                 case 0x40:
-                    let d = (v != 0)
-                    if monitors[o].dim != d { monitors[o].dim = d; anyChanged = true; onMonitorFlag?(o, 0x40, d) }
+                    if previous.dim != updated.dim, let value = updated.dim {
+                        flagChanges.append((o, bReq, value))
+                    }
                 case 0x46:
-                    let s = (v != 0)
-                    if monitors[o].sum != s { monitors[o].sum = s; anyChanged = true; onMonitorFlag?(o, 0x46, s) }
+                    if previous.sum != updated.sum, let value = updated.sum {
+                        flagChanges.append((o, bReq, value))
+                    }
                 default: break
                 }
                 continue
             }
-            guard i < inputs.count else { continue }
-            inputs[i].name = inputs[i].name ?? "Analog In \(i + 1)"
-            // the change-only guard (the same echo-protection)
-            switch bReq {
-            case 0x34:
-                let g = Double(v)
-                if inputs[i].micGain != g { inputs[i].micGain = g; anyChanged = true }
-            case 0x16:
-                let rl = DirectUSBClient.appMode(forDeviceByte: v)
-                if inputs[i].refLevel != rl { inputs[i].refLevel = rl; anyChanged = true }
-            case 0x15:
-                let p = (v != 0)
-                if inputs[i].phantom != p { inputs[i].phantom = p; anyChanged = true }
-            case 0x11:
-                let s = (v != 0)
-                if inputs[i].softLimit != s { inputs[i].softLimit = s; anyChanged = true }
-            case 0x13:
-                let p = (v != 0)
-                if inputs[i].polarity != p { inputs[i].polarity = p; anyChanged = true }
-            case 0x44:
-                let g = (v != 0)
-                if inputs[i].group != g { inputs[i].group = g; anyChanged = true }
-            default: break
-            }
+            guard i < nextInputs.count else { continue }
+            // The pure state operation owns mode/register matching and
+            // range validation. The display already has a default-name
+            // fallback, so an idle sweep does not write a default name.
+            _ = nextInputs[i].applyDirectRead(bReq, v)
         }
-        return anyChanged
+        let inputsChanged = nextInputs != inputs
+        let monitorsChanged = nextMonitors != monitors
+        if inputsChanged || monitorsChanged {
+            // One logical sweep = one store notification, not one per field.
+            DeviceState.shared.update(inputs: nextInputs, monitors: nextMonitors)
+        }
+        for (o, db) in gainChanges { onMonitorGain?(o, db) }
+        for (o, reg, value) in flagChanges { onMonitorFlag?(o, reg, value) }
+        return inputsChanged || monitorsChanged
     }
 
-    struct InputState {
-        var name: String?
-        var refLevel: Int?
-        var micGain: Double?
-        var instGain: Double?
-        var phantom: Bool?
-        var softLimit: Bool?
-        var polarity: Bool?
-        /// The input's ganging bit (hwin<i>.group — the touchscreen's linked
-        /// faders). Hardware does NOT mirror externally written gains when
-        /// ganged (verified: hwin0 → 30.5, ganged partner hwin1 stayed put),
-        /// so the app mirrors the ACTIVE gain write itself.
-        var group: Bool?
+    /// Forward to the same observable store used by AppDelegate. Nested
+    /// struct mutations write back through these computed properties, so
+    /// menu/shortcut/OS-mirror and window consumers cannot drift apart.
+    private var inputs: [InputState] {
+        get { DeviceState.shared.inputs }
+        set { DeviceState.shared.update(inputs: newValue) }
     }
-    /// Monitor outputs: 0 = Main Out (speakers), 1 = Headphones.
-    struct MonitorState {
-        var gain: Double?
-        var mute: Bool?
-        var dim: Bool?
-        var sum: Bool?
+    private var monitors: [MonitorState] {
+        get { DeviceState.shared.monitors }
+        set { DeviceState.shared.update(monitors: newValue) }
     }
-    private var inputs: [InputState] = (0..<4).map { _ in InputState() }
-    private var monitors: [MonitorState] = [.init(), .init()]
 
     /// Input ganging bits — `hwin<i>.group` ids, same refresh cadence.
     private var inputGroupIds: [[UInt8]] = Array(repeating: [], count: 4)
@@ -3277,16 +3281,16 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         // keep the title-bar dropdown on the ACTUAL live hardware rate
         // (rebuilds only when the advertised list changes)
         refreshSampleRatePopup()
-        let connected = isGlueConnected?() ?? false
+        let connected = isDeviceUsable?() ?? false
         // 11.6: when the tree never arrived (the daemon gone, no snapshot),
         // the input state comes from the device's read-backs
         let inputsUnknown = inputs.allSatisfy { $0.micGain == nil && $0.refLevel == nil }
-        if inputsUnknown, readInputDirect != nil {
+        if inputsUnknown, readInputDirect != nil, usesDirectTransport?() == true {
             readInputsFromDevice(force: true)
         }
         // 11.6: while the window is visible in direct mode, follow the
         // HARDWARE — front-panel gain/type changes flow back on this cadence
-        let directMode = connected && (isDirectMode?() ?? false)
+        let directMode = connected && (usesDirectTransport?() ?? false)
         if directMode, readInputDirect != nil, devicePollTimer == nil {
             // 11.7 ADAPTIVE: the idle = one sweep per 0.5 s; after a
             // detected change = 0.1 s bursts for 1.5 s (tracking the
@@ -3311,16 +3315,16 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         for i in 0..<4 {
             let st = inputs[i]
             let t = PathIds.active
-            let lineMode = st.refLevel == 2 || st.refLevel == 3
-            // direct mode (glue offline): the vendor writes exist (0x34/0x36)
-            // — no captured path-id needed
-            let directMode = connected && (isDirectMode?() ?? false)
+            let mode = st.refLevel
+            // direct mode (glue offline): 0x34/0x3e gains and the 0x16
+            // type write exist — no captured path-id needed
+            let directMode = connected && (usesDirectTransport?() ?? false)
             levelPopups[i].isEnabled = connected && !learning && autoRunning.isEmpty
                 && (directMode || t.hwinRefLevel[i] != nil)
             // the hardware level is UNKNOWN while the device is away —
             // the tree still holds the last value, but it is not live
             if connected, let rl = st.refLevel {
-                levelPopups[i].title = Self.levelLabels[rl] ?? "—"
+                levelPopups[i].title = rl.label
             } else {
                 levelPopups[i].title = "—"
             }
@@ -3329,7 +3333,9 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
             // Instrument mode. Instead of HIDING controls at the line
             // levels, they stay in place GRAYED OUT — the strip never
             // moves.
-            let preampActive = !lineMode
+            // Unknown and line modes are not preamp-active. In particular,
+            // nil must never enable a gain or Auto Gain action.
+            let preampActive = mode?.hasPreamp == true
 
             let mineRunning = autoRunning.contains(i)
             // disabled while a LEARNING capture runs or the input is at
@@ -3367,30 +3373,47 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
                 attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: agColor])
             syncAutoStatusDot(i, title: mineRunning ? agTitle : nil)
 
-            let micId = t.hwinMicGain[i], instId = t.hwinInstGain[i]
+            let activeGainId: [UInt8]?
+            switch mode {
+            case .mic: activeGainId = t.hwinMicGain[i]
+            case .instrument: activeGainId = t.hwinInstGain[i]
+            default: activeGainId = nil
+            }
             gainKnobs[i].isEnabled = preampActive && connected && !learning
-                && (directMode || (micId != nil && instId != nil)) && autoRunning.isEmpty
+                && (directMode || activeGainId.map { !$0.isEmpty } == true)
+                && autoRunning.isEmpty
             let shown: Double
-            if st.refLevel == 4 { shown = st.instGain ?? st.micGain ?? 0 }
-            else { shown = st.micGain ?? st.instGain ?? 0 }
+            let hasActiveGain: Bool
+            switch mode {
+            case .mic:
+                shown = st.micGain ?? 0
+                hasActiveGain = st.micGain != nil
+            case .instrument:
+                shown = st.instGain ?? 0
+                hasActiveGain = st.instGain != nil
+            default:
+                shown = 0
+                hasActiveGain = false
+            }
             if gainKnobs[i].doubleValue != shown { gainKnobs[i].doubleValue = shown }
-            // a LIVE hardware reading — or "—" when the device is
-            // unreachable: the tree still holds the last value, but it
-            // is stale, so it is not shown as if it were live
-            gainKnobs[i].valueKind = (connected && (st.micGain != nil || st.instGain != nil))
-                ? .live : .unknown
+            // Only the ACTIVE mode's reading is live. A Mic value must never
+            // be displayed as an Instrument value (or vice versa).
+            gainKnobs[i].valueKind = (connected && hasActiveGain) ? .live : .unknown
 
             // 48V applies to Mic mode only — visible but grayed elsewhere
             setToggle(toggles48V[i], st.phantom,
-                      enabled: preampActive && st.refLevel != 4
+                      enabled: st.refLevel == .mic
                           && connected && !learning
-                          && (directMode || t.hwinPhantom[i] != nil))
+                          && (directMode || t.hwinPhantom[i] != nil),
+                      deviceAvailable: connected)
             setToggle(softLimitToggles[i], st.softLimit,
                       enabled: connected && !learning
-                          && (directMode || t.hwinSoftLimit[i] != nil))
+                          && (directMode || t.hwinSoftLimit[i] != nil),
+                      deviceAvailable: connected)
             setToggle(polarityToggles[i], st.polarity,
                       enabled: connected && !learning
-                          && (directMode || t.hwinPolarity[i] != nil))
+                          && (directMode || t.hwinPolarity[i] != nil),
+                      deviceAvailable: connected)
         }
 
         // Ganging link toggles — engaged when the pair's hwinN.group bits
@@ -3398,8 +3421,18 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         // Control 2). Enabled once both group ids are known (a serial).
         for (a, l) in linkToggles.enumerated() {
             let b1 = a * 2, b2 = b1 + 1
-            setToggle(l, (inputs[b1].group ?? false) && (inputs[b2].group ?? false),
-                      enabled: connected && !learning)
+            let firstGroup = inputs[b1].group, secondGroup = inputs[b2].group
+            let pairKnown = firstGroup != nil && secondGroup != nil
+            let disagreeing = pairKnown && firstGroup != secondGroup
+            let groupState = Self.knownPairGroup(firstGroup, secondGroup)
+            setToggle(l, groupState,
+                      enabled: connected && !learning && pairKnown
+                          && (groupState != nil || disagreeing),
+                      deviceAvailable: connected,
+                      unknownEnabled: disagreeing,
+                      unknownAccessibility: disagreeing ? "mixed" : nil,
+                      unknownTooltip: disagreeing
+                          ? "— inconsistent — click to link both" : nil)
         }
 
         // INPUT BANK — Analog 1–4 / Optical 1–8: the segmented
@@ -3498,7 +3531,7 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
             let sumId = o == 0 ? t.hwout0Sum : t.hwout1Sum
 
             monKnobs[o].isEnabled = connected && !learning && !gainId.isEmpty
-            let g = min(max(st.gain ?? 0, AppDelegate.minDB), AppDelegate.maxDB)
+            let g = min(max(st.gain ?? 0, GainDomain.minDB), GainDomain.maxDB)
             if monKnobs[o].doubleValue != g { monKnobs[o].doubleValue = g }
             // a LIVE hardware reading — or "—" when the device is
             // unreachable: the tree still holds the last value, but it
@@ -3511,10 +3544,16 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
             // state stays truthful. Gating on the nil ids alone kept these
             // three greyed out whenever the glue tree (the serial's only
             // source) never arrived.
-            let directOut = isDirectMode?() == true
-            setToggle(muteToggles[o], st.mute, enabled: connected && !learning && !muteId.isEmpty)
-            setToggle(dimToggles[o], st.dim, enabled: connected && !learning && (dimId != nil || directOut))
-            setToggle(monoToggles[o], st.sum, enabled: connected && !learning && (sumId != nil || directOut))
+            let directOut = usesDirectTransport?() == true
+            setToggle(muteToggles[o], st.mute,
+                      enabled: connected && !learning && !muteId.isEmpty,
+                      deviceAvailable: connected)
+            setToggle(dimToggles[o], st.dim,
+                      enabled: connected && !learning && (dimId != nil || directOut),
+                      deviceAvailable: connected)
+            setToggle(monoToggles[o], st.sum,
+                      enabled: connected && !learning && (sumId != nil || directOut),
+                      deviceAvailable: connected)
 
             // Mute's clearest active state: the red M glyph itself — no
             // extra badge or dot. (Learn lives in the group-title menu.)
@@ -3531,7 +3570,8 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         // (hotkeys/MIDI/menu can all change it), the speaker is ON while
         // BOTH monitor outputs are muted. Tooltips follow the states.
         let tbActive = talkbackState?() ?? false
-        let bothMuted = (monitors[0].mute ?? false) && (monitors[1].mute ?? false)
+        let muteUnknown = monitors.contains { $0.mute == nil }
+        let bothMuted = monitors.allSatisfy { $0.mute == true }
         // the top-bar Auto Gain chip is a plain action: it calibrates
         // EVERY Mic/Instrument input at once. The animation lives on each
         // input's own button, and the footer owns the Cancel.
@@ -3554,10 +3594,12 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         talkbackButton?.toolTip = tbActive ? "Talkback active" : "Talkback"
         // The global mute tile is STATE-colored: green while the outputs
         // are unmuted, red + slashed speaker while Mute All is engaged.
-        muteAllButton?.state = bothMuted ? .on : .off
-        muteAllButton?.isEnabled = connected && !learning
-        muteAllButton?.idleTint = connected && !bothMuted ? GGTheme.muteIdle : nil
-        muteAllButton?.toolTip = bothMuted ? "Unmute all outputs" : "Mute all outputs"
+        muteAllButton?.state = muteUnknown ? .mixed : (bothMuted ? .on : .off)
+        muteAllButton?.isEnabled = connected && !learning && !muteUnknown
+        muteAllButton?.setAccessibilityValue(muteUnknown ? "unknown" : (bothMuted ? "on" : "off"))
+        muteAllButton?.idleTint = connected && !muteUnknown && !bothMuted ? GGTheme.muteIdle : nil
+        muteAllButton?.toolTip = muteUnknown ? "Mute all outputs — state unknown"
+            : (bothMuted ? "Unmute all outputs" : "Mute all outputs")
 
         updateFeedback(connected: connected, insertLive: live)
         // NOTE: no geometry work here — resizing during a refresh cancels
@@ -3671,7 +3713,7 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         let usb: String
         if isDevicePresent?() != true {
             usb = "not on the bus"
-        } else if isGlueConnected?() == true {
+        } else if isDeviceUsable?() == true {
             usb = "connected — control answering"
         } else {
             usb = "on the bus, control not answering (booting or wedged)"
@@ -3717,8 +3759,40 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
     }
     private var feedbackPopover: NSPopover?
 
-    /// Full-state sync from the glue tree (AppDelegate.onTree → here).
-    func updateTree(_ tree: [String: Any]) {
+    // Compatibility wrappers for callers of the old controller helpers. The
+    // canonical merge rules live in DeviceState, not in this UI controller.
+    static func mergedInputState(_ current: InputState, tree: [String: Any], index: Int) -> InputState {
+        DeviceState.mergedInputState(current, tree: tree, index: index)
+    }
+
+    static func mergedMonitorState(_ current: MonitorState, tree: [String: Any], output: Int) -> MonitorState {
+        DeviceState.mergedMonitorState(current, tree: tree, output: output)
+    }
+
+    static func mergedTreeStates(_ tree: [String: Any],
+                                 currentInputs: [InputState],
+                                 currentMonitors: [MonitorState]) -> (
+        inputs: [InputState], monitors: [MonitorState],
+        mainGain: Double?, headphonesGain: Double?
+    ) {
+        DeviceState.mergedTreeStates(tree, currentInputs: currentInputs, currentMonitors: currentMonitors)
+    }
+
+    /// Full-state sync from the glue tree. This is deliberately a thin wrapper:
+    /// DeviceState owns the merge/commit, while this method owns window metadata.
+    /// Returns the gains present and valid in THIS tree so AppDelegate can
+    /// retain gainKnown on partial trees instead of marking them unknown.
+    @discardableResult
+    func updateTree(_ tree: [String: Any]) -> (mainGain: Double?, headphonesGain: Double?) {
+        let gains = DeviceState.shared.apply(tree: tree)
+        updateTreeMetadata(tree)
+        return gains
+    }
+
+    /// Update only the window's tree-derived metadata. AppDelegate can apply
+    /// the canonical state through DeviceState directly and call this method
+    /// for the UI, avoiding an AppDelegate → UI state-mutation dependency.
+    func updateTreeMetadata(_ tree: [String: Any]) {
         interfaceName = Self.interfaceName(from: tree)
         subtitleField?.stringValue = interfaceName
         // the unit's identity at the footer's bottom right — QUIET:
@@ -3728,37 +3802,6 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         if let serial = Self.serial(from: tree) {
             serialField?.isHidden = false
             serialField?.toolTip = "Apogee Quartet · \(serial)"
-        }
-        for i in 0..<4 {
-            var st = InputState()
-            if let node = findTyped(tree, "hwin\(i)") {
-                st.name = (node["props"] as? [String: Any])?["name"] as? String
-                st.refLevel = GlueClient.intProp(node, "analogRefLevel")
-                st.softLimit = (GlueClient.intProp(node, "softLimit") ?? 0) == 1
-                st.polarity = (GlueClient.intProp(node, "polarityInvert") ?? 0) == 1
-                if let mic = findTyped(node, "micSettings") {
-                    st.phantom = (GlueClient.intProp(mic, "phantom") ?? 0) == 1
-                    if let pre = findTyped(mic, "PreModelQuartet") {
-                        st.micGain = GlueClient.doubleProp(pre, "gain")
-                    }
-                }
-                if let inst = findTyped(node, "instSettings"),
-                   let pre = findTyped(inst, "PreModelQuartet") {
-                    st.instGain = GlueClient.doubleProp(pre, "gain")
-                }
-                st.group = (GlueClient.intProp(node, "group") ?? 0) == 1
-            }
-            inputs[i] = st
-        }
-        for o in 0..<2 {
-            var st = MonitorState()
-            if let node = findTyped(tree, "hwout\(o)") {
-                st.gain = GlueClient.doubleProp(node, "gain")
-                st.mute = (GlueClient.intProp(node, "mute") ?? 0) == 1
-                st.dim = (GlueClient.intProp(node, "dim") ?? 0) == 1
-                st.sum = (GlueClient.intProp(node, "sum") ?? 0) == 1
-            }
-            monitors[o] = st
         }
         // input ganging ids (hwinN.group) — for echo matching + writes
         if let serial = Self.serial(from: tree) {
@@ -3776,40 +3819,70 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         if AutoGainEngine.shared.isRunning {
             AutoGainEngine.shared.noteGlueEvent(id: event.id, tag: event.tag, value: event.value)
         }
+        // The event owns the single protocol boolean decoder; invalid or
+        // truncated payloads remain unknown and cannot erase last-known state.
+        let boolValue = event.boolValue
         // ganging echoes (hwin<i>.group) — anyone can toggle a link
         if event.tag == 3, !inputGroupIds.isEmpty,
-           let idx = inputGroupIds.firstIndex(of: event.id) {
-            if inputs[idx].group != (event.value.first == 1) {
-                inputs[idx].group = event.value.first == 1
+           let idx = inputGroupIds.firstIndex(of: event.id), let value = boolValue {
+            if inputs[idx].group != value {
+                inputs[idx].group = value
                 refresh()
             }
         }
         let t = PathIds.active
         for i in 0..<4 {
             if event.tag == 1, let id = t.hwinRefLevel[i], id == event.id,
-               let v = event.value.readInt32() { inputs[i].refLevel = Int(v); refresh() }
+               let v = event.value.readInt32(),
+               let mode = InputMode(rawValue: Int(v)) {
+                inputs[i].refLevel = mode
+                refresh()
+            }
             if event.tag == 4, let id = t.hwinMicGain[i], id == event.id,
-               let v = event.value.readDouble() { inputs[i].micGain = v; refresh() }
+               let v = event.value.readDouble(), GainDomain.isValidInputGain(v) {
+                inputs[i].micGain = v; refresh()
+            }
             if event.tag == 4, let id = t.hwinInstGain[i], id == event.id,
-               let v = event.value.readDouble() { inputs[i].instGain = v; refresh() }
-            if event.tag == 3, let id = t.hwinPhantom[i], id == event.id {
-                inputs[i].phantom = event.value.first == 1; refresh() }
-            if event.tag == 3, let id = t.hwinSoftLimit[i], id == event.id {
-                inputs[i].softLimit = event.value.first == 1; refresh() }
-            if event.tag == 3, let id = t.hwinPolarity[i], id == event.id {
-                inputs[i].polarity = event.value.first == 1; refresh() }
+               let v = event.value.readDouble(), GainDomain.isValidInputGain(v) {
+                inputs[i].instGain = v; refresh()
+            }
+            if event.tag == 3, let id = t.hwinPhantom[i], id == event.id, let value = boolValue {
+                inputs[i].phantom = value; refresh()
+            }
+            if event.tag == 3, let id = t.hwinSoftLimit[i], id == event.id, let value = boolValue {
+                inputs[i].softLimit = value; refresh()
+            }
+            if event.tag == 3, let id = t.hwinPolarity[i], id == event.id, let value = boolValue {
+                inputs[i].polarity = value; refresh()
+            }
         }
         for o in 0..<2 {
             if event.tag == 4, o == 0, t.hwout0Gain == event.id,
-               let v = event.value.readDouble() { monitors[0].gain = v; refresh() }
+               let v = event.value.readDouble(), GainDomain.isValidDB(v) {
+                monitors[0].gain = v; refresh()
+            }
             if event.tag == 4, o == 1, t.hwout1Gain == event.id,
-               let v = event.value.readDouble() { monitors[1].gain = v; refresh() }
-            if event.tag == 3, o == 0, t.hwout0Mute == event.id { monitors[0].mute = event.value.first == 1; refresh() }
-            if event.tag == 3, o == 1, t.hwout1Mute == event.id { monitors[1].mute = event.value.first == 1; refresh() }
-            if event.tag == 3, o == 0, t.hwout0Dim == event.id { monitors[0].dim = event.value.first == 1; refresh() }
-            if event.tag == 3, o == 1, t.hwout1Dim == event.id { monitors[1].dim = event.value.first == 1; refresh() }
-            if event.tag == 3, o == 0, t.hwout0Sum == event.id { monitors[0].sum = event.value.first == 1; refresh() }
-            if event.tag == 3, o == 1, t.hwout1Sum == event.id { monitors[1].sum = event.value.first == 1; refresh() }
+               let v = event.value.readDouble(), GainDomain.isValidDB(v) {
+                monitors[1].gain = v; refresh()
+            }
+            if event.tag == 3, o == 0, t.hwout0Mute == event.id, let value = boolValue {
+                monitors[0].mute = value; refresh()
+            }
+            if event.tag == 3, o == 1, t.hwout1Mute == event.id, let value = boolValue {
+                monitors[1].mute = value; refresh()
+            }
+            if event.tag == 3, o == 0, t.hwout0Dim == event.id, let value = boolValue {
+                monitors[0].dim = value; refresh()
+            }
+            if event.tag == 3, o == 1, t.hwout1Dim == event.id, let value = boolValue {
+                monitors[1].dim = value; refresh()
+            }
+            if event.tag == 3, o == 0, t.hwout0Sum == event.id, let value = boolValue {
+                monitors[0].sum = value; refresh()
+            }
+            if event.tag == 3, o == 1, t.hwout1Sum == event.id, let value = boolValue {
+                monitors[1].sum = value; refresh()
+            }
         }
     }
 
@@ -3874,6 +3947,10 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
     }
 
     private func startLearn(_ column: LearnColumn) {
+        guard isGlueTransport?() == true else {
+            showAutoStatus("Learn requires Apogee Control 2 (Glue)", clearAfter: 6, kind: .warning)
+            return
+        }
         let targets: [(String, UInt8, String)]
         switch column {
         case .input(let i): targets = missingInputTargets(i)
@@ -4196,7 +4273,7 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         // A tree that belongs to a device that has gone away is STALE:
         // it may still carry the last rate, but it is not the active
         // one. Core Audio is the authority while the device is there.
-        let live = deviceRate ?? ((isGlueConnected?() ?? false) ? treeRate : nil)
+        let live = deviceRate ?? ((isDeviceUsable?() ?? false) ? treeRate : nil)
 
         guard let live else {
             // UNKNOWN: no device, no rate. Say so — never pass a default
@@ -4214,6 +4291,14 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         selector.update(rates: rates, current: live)
     }
 
+    /// The Glue sample-rate id is available only while the Glue transport is
+    /// actually connected. A retained serial after Glue disconnects is not
+    /// evidence of a usable Glue session; nil selects the CoreAudio fallback.
+    static func sampleRateGlueID(glueTransport: Bool, activeSerial: String?) -> [UInt8]? {
+        guard glueTransport, let serial = activeSerial, !serial.isEmpty else { return nil }
+        return PathIds.hash("/dev/\(serial)/samplerate")
+    }
+
     /// A rate was picked in the readout's menu — write it to the device.
     private func requestSampleRate(_ requested: Double) {
         QBLog.log("control: sampleRateChanged fired")
@@ -4225,10 +4310,17 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         // the device node's `samplerate` (path-id = java31 hash, var-tag 4
         // double; live-verified Oct 21 2026, see docs/protocol-notes.md).
         // Fallback when Glue is offline: the plain CoreAudio property write.
-        if isGlueConnected?() == true, let serial = PathIds.activeSerial {
-            let id = PathIds.hash("/dev/\(serial)/samplerate")
-            onWriteDouble?(id, requested)
-            QBLog.log("control: setProperty samplerate \(Int(requested)) Hz via glue (id \(id.map { String(format: "%02x", $0) }.joined()))")
+        if let id = Self.sampleRateGlueID(glueTransport: isGlueTransport?() == true,
+                                          activeSerial: PathIds.activeSerial) {
+            let ok = onWriteDouble?(id, requested) == true
+            if ok {
+                QBLog.log("control: setProperty samplerate \(Int(requested)) Hz via glue (id \(id.map { String(format: "%02x", $0) }.joined()))")
+            } else {
+                reportWriteFailure()
+                QBLog.log("control: samplerate write failed; restoring the previous selection")
+                refreshSampleRatePopup()
+                return
+            }
         } else {
             InsertServer.setDeviceSampleRate(requested)
             QBLog.log("control: setProperty samplerate \(Int(requested)) Hz via CoreAudio (glue offline)")
@@ -5592,8 +5684,8 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         body.translatesAutoresizingMaskIntoConstraints = false
 
         let sl = GainKnob()
-        sl.minValue = AppDelegate.minDB
-        sl.maxValue = AppDelegate.maxDB
+        sl.minValue = GainDomain.minDB
+        sl.maxValue = GainDomain.maxDB
         sl.doubleValue = 0
         sl.target = self
         sl.action = #selector(monSlid(_:))
@@ -5689,7 +5781,7 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         item.tag = 600 + i
         // a capture listens to the device's own event stream — without
         // the device there is nothing to learn FROM
-        item.isEnabled = learning || ((isGlueConnected?() ?? false)
+        item.isEnabled = learning || ((isGlueTransport?() ?? false)
                                       && !missingInputTargets(i).isEmpty)
         menu.items = [item]
         menu.popUp(positioning: item, at: NSPoint(x: 0, y: -4), in: view)
@@ -5708,7 +5800,7 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         item.tag = 1100 + o
         // a capture listens to the device's own event stream — without
         // the device there is nothing to learn FROM
-        item.isEnabled = learning || ((isGlueConnected?() ?? false)
+        item.isEnabled = learning || ((isGlueTransport?() ?? false)
                                       && !missingMonitorTargets(o).isEmpty)
         menu.items = [item]
         menu.popUp(positioning: item, at: NSPoint(x: 0, y: -4), in: view)
@@ -5727,23 +5819,19 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         togglePinned()
     }
 
-    /// The input-mode menu items (refLevel values → labels).
-    private static let levelLabels: [Int: String] = [
-        1: "Mic", 2: "+4 dBu", 3: "−10 dBV", 4: "Instrument",
-    ]
-
     /// The input-mode dropdown opens its menu (the shared dropdown's
-    /// action — the menu's items route to levelItemChosen).
+    /// action — the menu's items route to levelItemChosen). InputMode is the
+    /// single source of these labels.
     @objc private func levelMenuOpened(_ sender: SourceMenuButton) {
         let i = sender.tag - 100
         let menu = NSMenu()
-        for (v, label) in Self.levelLabels.sorted(by: { $0.key < $1.key }) {
-            let item = NSMenuItem(title: label, action: #selector(levelItemChosen(_:)),
+        for mode in InputMode.allCases.sorted(by: { $0.rawValue < $1.rawValue }) {
+            let item = NSMenuItem(title: mode.label, action: #selector(levelItemChosen(_:)),
                                    keyEquivalent: "")
             item.target = self
             item.tag = 100 + i
-            item.representedObject = NSNumber(value: v)
-            item.state = inputs[i].refLevel == v ? .on : .off
+            item.representedObject = NSNumber(value: mode.rawValue)
+            item.state = inputs[i].refLevel == mode ? .on : .off
             menu.addItem(item)
         }
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -2), in: sender)
@@ -5754,16 +5842,16 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
     @objc private func levelItemChosen(_ item: NSMenuItem) {
         let i = item.tag - 100
         guard !suppressActions, !isLearning, !AutoGainEngine.shared.isRunning,
-              let v = (item.representedObject as? NSNumber)?.intValue else { return refresh() }
-        guard (1...4).contains(v) else { return refresh() }
-        if let id = PathIds.active.hwinRefLevel[i], !id.isEmpty {
-            inputs[i].refLevel = v
-            onWriteInt?(id, Int32(v))
-        } else {
-            // 11.6 offline: no captured id — write the type straight to the device
-            guard onDirectInputType?(i, Int32(v)) == true else { return refresh() }
-            inputs[i].refLevel = v
+              let raw = (item.representedObject as? NSNumber)?.intValue,
+              let mode = InputMode(rawValue: raw) else { return refresh() }
+        // AppDelegate owns Glue-vs-USB selection. Update the model only after
+        // the selected transport reports a successful write; a failed USB
+        // write must not leave the popup claiming the new mode.
+        guard onInputType?(i, mode) == true else {
+            reportWriteFailure()
+            return refresh()
         }
+        inputs[i].refLevel = mode
         refresh()
     }
 
@@ -5773,9 +5861,9 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
     @objc private func gainSlid(_ sender: NSControl) {
         let i = sender.tag - 200
         guard !suppressActions, !isLearning, !AutoGainEngine.shared.isRunning else { return }
-        if let rl = inputs[i].refLevel, rl == 2 || rl == 3 { return }
+        guard inputs[i].refLevel?.hasPreamp == true else { return }
         let v = min(max(sender.doubleValue, 0), 75)
-        writeInputGain(i, v)
+        _ = writeInputGain(i, v)
         refresh()
     }
 
@@ -5786,65 +5874,109 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         let a = sender.tag - 1400
         guard !suppressActions, !isLearning, a >= 0, a <= 1 else { return }
         let b1 = a * 2, b2 = b1 + 1
-        let on = !(inputs[b1].group ?? false)        // toggle intent
-        // 11.7: the group register = 0x44 (sweep-verified; the daemon wrote
-        // BOTH pair members) — the direct path needs no captured ids
-        // 11.7: the DIRECT branch FIRST — isGlueConnected counts the app's
-        // own USB session as "glue" (the circular gate that sent these
-        // writes into the dead TCP socket)
-        let id1 = inputGroupIds[b1], id2 = inputGroupIds[b2]
-        if isDirectMode?() == true {
-            QBLog.log("control: link pair \(b1 + 1)+\(b2 + 1) → \(on ? "on" : "off") (directUSB 0x44)")
-            onDirectInputFlag?(0x44, b1, on)
-            onDirectInputFlag?(0x44, b2, on)
-            // mirror the gains too: the newly-ganged pair should agree —
-            // take the ACTIVE input's gain onto the partner
-            let srcGain = inputs[b1].refLevel == 4 ? inputs[b1].instGain : inputs[b1].micGain
-            if on, let g = srcGain {
-                _ = onDirectInputGain?(b2, g)
-                if inputs[b2].refLevel == 4 { inputs[b2].instGain = g } else { inputs[b2].micGain = g }
+        // Unknown bits still cannot guess an intent. A known disagreeing
+        // pair is repairable: explicitly reconcile both bits to LINKED.
+        guard let on = Self.pairGroupWriteTarget(inputs[b1].group, inputs[b2].group) else {
+            return refresh()
+        }
+
+        // AppDelegate owns the transport for both 0x44 writes. Reconcile
+        // each successful write independently if the other one fails; never
+        // claim that both group bits were kept when only one landed.
+        let firstOK = onInputFlag?(0x44, b1, on) == true
+        let secondOK = onInputFlag?(0x44, b2, on) == true
+        if firstOK { inputs[b1].group = on }
+        if secondOK { inputs[b2].group = on }
+        guard firstOK && secondOK else {
+            reportWriteFailure()
+            QBLog.log("control: link pair write incomplete; reconciling hardware state")
+            reconcileDeviceState()
+            refresh()
+            return
+        }
+
+        // A newly-ganged pair mirrors only a real preamp gain in the same
+        // mode. Line-mode and unknown-mode pairs never issue a gain write.
+        if on, let mode = inputs[b1].refLevel, mode.hasPreamp,
+           inputs[b2].refLevel == mode,
+           let gain = activeGain(inputs[b1], mode) {
+            if !mirrorGangedGain(from: b1, to: b2, value: gain, mode: mode) {
+                QBLog.log("control: ganged partner gain write failed; reconciling")
+                reconcileDeviceState()
             }
-        } else if !id1.isEmpty, !id2.isEmpty, isGlueConnected?() == true {
-            QBLog.log("control: link pair \(b1 + 1)+\(b2 + 1) → \(on ? "on" : "off") (glue)")
-            onWriteBool?(id1, on)
-            onWriteBool?(id2, on)
-        } else { return }
-        inputs[b1].group = on
-        inputs[b2].group = on
+        }
         refresh()
+    }
+
+    private func stateWithActiveGain(_ state: InputState, _ mode: InputMode,
+                                     _ value: Double) -> InputState {
+        var updated = state
+        if mode == .mic { updated.micGain = value } else { updated.instGain = value }
+        return updated
+    }
+
+    private func activeGain(_ state: InputState, _ mode: InputMode) -> Double? {
+        mode == .mic ? state.micGain : state.instGain
+    }
+
+    /// One ganged-gain rule for both the slider and link-toggle call sites:
+    /// both group bits must be known/on, and both inputs must use the same
+    /// preamp-capable mode. Line-mode pairs never mirror a gain write.
+    private func shouldMirrorGain(_ source: InputState, _ partner: InputState,
+                                  _ mode: InputMode) -> Bool {
+        mode.hasPreamp && source.refLevel == mode && partner.refLevel == mode
+            && source.group == true && partner.group == true
+    }
+
+    private func reconcileDeviceState() {
+        if usesDirectTransport?() == true { triggerDeviceSweep() }
+        else { onRequestTree?() }
+    }
+
+    /// A failed write reverts/reconciles the control, but the user also needs
+    /// to know that the device did not confirm it. Use the existing footer.
+    private func reportWriteFailure() {
+        showAutoStatus("Write failed — device did not answer", clearAfter: 6, kind: .error)
+    }
+
+    /// Mirror one active-mode gain through AppDelegate's transport owner and
+    /// update local state only after that write reports success.
+    @discardableResult
+    private func mirrorGangedGain(from source: Int, to partner: Int,
+                                  value: Double, mode: InputMode) -> Bool {
+        guard shouldMirrorGain(inputs[source], inputs[partner], mode) else { return false }
+        guard onInputGain?(partner, value, mode) == true else {
+            reportWriteFailure()
+            return false
+        }
+        inputs[partner] = stateWithActiveGain(inputs[partner], mode, value)
+        return true
     }
 
     /// THE input-gain write: the active mode's `PreModelQuartet.gain` for
     /// this channel, mirrored onto the ganged partner when both ganging
-    /// bits are set AND both inputs sit in the same analog level (a Mic
-    /// input and an Instrument input can be flagged ganged without their
-    /// gain transports sharing a rail — mirror only matching pairs).
-    /// Hardware does NOT mirror externally written gains even for ganged
-    /// inputs (verified live: hwin0 → 30.5 dB with hwin1 ganged at 0.5 dB),
-    /// so the mirror is the app's job. Auto Gain deliberately does NOT
-    /// route through this (its engine orchestrates individual channels).
-    private func writeInputGain(_ i: Int, _ v: Double) {
-        let t = PathIds.active
-        let rl = inputs[i].refLevel
-        let activeId = rl == 4 ? t.hwinInstGain[i] : t.hwinMicGain[i]
-        if activeId == nil || activeId?.isEmpty == true {
-            // 11.6 offline: no captured id — write straight to the device
-            guard onDirectInputGain?(i, v) == true else { return }
-            if rl == 4 { inputs[i].instGain = v } else { inputs[i].micGain = v }
-            return
+    /// bits are set AND both inputs sit in the same analog level. The
+    /// controller never chooses USB versus Glue; AppDelegate does that and
+    /// returns the actual write result.
+    @discardableResult
+    private func writeInputGain(_ i: Int, _ v: Double) -> Bool {
+        guard let mode = inputs[i].refLevel, mode.hasPreamp, v.isFinite else { return false }
+        let clamped = min(max(v, 0), 75)
+        guard onInputGain?(i, clamped, mode) == true else {
+            reportWriteFailure()
+            return false
         }
-        guard let id = activeId else { return }
-        onWriteDouble?(id, v)
-        if rl == 4 { inputs[i].instGain = v } else { inputs[i].micGain = v }
+        inputs[i] = stateWithActiveGain(inputs[i], mode, clamped)
+
         let p = (i % 2 == 0) ? i + 1 : i - 1
-        guard p >= 0, p < 4, inputs[i].group == true, inputs[p].group == true,
-              inputs[p].refLevel == rl else { return }
-        let partnerId = (rl == 4 ? t.hwinInstGain[p] : t.hwinMicGain[p])
-        if let pid = partnerId {
-            onWriteDouble?(pid, v)
-            if rl == 4 { inputs[p].instGain = v } else { inputs[p].micGain = v }
+        guard p >= 0, p < 4, shouldMirrorGain(inputs[i], inputs[p], mode) else { return true }
+        if mirrorGangedGain(from: i, to: p, value: clamped, mode: mode) {
+            QBLog.log("control: ganged write pair input \(i + 1) & \(p + 1) \(clamped) dB")
+        } else {
+            QBLog.log("control: ganged partner write failed for input \(p + 1); reconciling")
+            reconcileDeviceState()
         }
-        QBLog.log("control: ganged write \(i % 2) pair input \(i + 1) & \(p + 1) \(v) dB")
+        return true
     }
 
     // Auto Gain
@@ -5869,20 +6001,19 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
     }
 
     private func startAutoGain(for indices: [Int]) {
-        guard (isGlueConnected?() ?? false) else { return }
+        guard (isDeviceUsable?() ?? false) else { return }
         // the ADAT metering tap yields the device's one IOProc first
         AdatGainEngine.shared.pauseForAutoGain()
         var params: [AutoGainEngine.StartParams] = []
         for i in indices {
-            guard let rl = inputs[i].refLevel, rl == 1 || rl == 4 else { continue }
+            guard let rl = inputs[i].refLevel, rl == .mic || rl == .instrument else { continue }
             let t = PathIds.active
-            let gainId = rl == 4 ? t.hwinInstGain[i] : t.hwinMicGain[i]
-            let current = rl == 4 ? inputs[i].instGain : inputs[i].micGain
-            // 11.7 direct mode: the gains write straight to 0x34/0x3e —
-            // no captured ids required, the engine routes through
-            // applyAutoGain either way
-            guard isDirectMode?() == true || (gainId != nil && current != nil),
-                  let current else { continue }
+            let gainId = rl == .instrument ? t.hwinInstGain[i] : t.hwinMicGain[i]
+            let current = rl == .instrument ? inputs[i].instGain : inputs[i].micGain
+            // The current active-mode reading is required. Transport and
+            // path-id availability are checked by AppDelegate's write
+            // callback; the controller does not recompute a direct fallback.
+            guard let current else { continue }
             params.append(AutoGainEngine.StartParams(
                 input: i,
                 activeGainId: gainId ?? [],
@@ -5902,29 +6033,23 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
 
     /// Engine → hardware + window state: write an input's ACTIVE mode
     /// preamp gain (the engine clamps and floors; same plumbing as the slider).
-    func applyAutoGain(_ i: Int, _ v: Double) {
-        let t = PathIds.active
-        let clamped = min(max(v, AutoGainEngine.minGainDB), AutoGainEngine.maxGainDB)
-        let rl = inputs[i].refLevel
-        // 11.7 DIRECT FIRST: the captured ids are empty arrays offline —
-        // the onWriteDouble translation has no entry and DROPS the write
-        // (the engine's gains never reached the hardware). The index-based
-        // direct write (0x34/0x3e) always works.
-        if isDirectMode?() == true {
-            if onDirectInputGain?(i, clamped) == true {
-                if rl == 4 { inputs[i].instGain = clamped } else { inputs[i].micGain = clamped }
-            }
+    @discardableResult
+    func applyAutoGain(_ i: Int, _ v: Double) -> Bool {
+        guard let mode = inputs[i].refLevel, mode.hasPreamp, v.isFinite else {
             refresh()
-            return
+            return false
         }
-        if rl == 4, let id = t.hwinInstGain[i] {
-            onWriteDouble?(id, clamped)
-            inputs[i].instGain = clamped
-        } else if let id = t.hwinMicGain[i] {
-            onWriteDouble?(id, clamped)
-            inputs[i].micGain = clamped
+        let clamped = min(max(v, AutoGainEngine.minGainDB), AutoGainEngine.maxGainDB)
+        // No rl ?? Mic fallback and no line-mode Mic-ID fallback: the
+        // active mode and AppDelegate's transport result are both required.
+        guard onInputGain?(i, clamped, mode) == true else {
+            reportWriteFailure()
+            refresh()
+            return false
         }
+        inputs[i] = stateWithActiveGain(inputs[i], mode, clamped)
         refresh()
+        return true
     }
 
     /// The static status dot beside the active Auto Gain label — a
@@ -5978,7 +6103,7 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         // costs orders of magnitude more.
         if autoGainStatus == line, autoGainDetail == detail,
            autoGainKind == kind, seconds == nil,
-           let connected = isGlueConnected?() {
+           let connected = isDeviceUsable?() {
             autoGainRemaining = remaining
             updateFeedback(connected: connected, insertLive: InsertServer.shared.running)
             return
@@ -6090,53 +6215,33 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
     /// +48V / Soft Limit / Polarity toggles (per input).
     @objc private func inputToggleChanged(_ sender: NSButton) {
         let tag = sender.tag
-        let on = sender.state == .on
         let i = tag % 100
-        let t = PathIds.active
-        let id: [UInt8]?
+        guard !suppressActions, !isLearning, (0..<4).contains(i) else { return refresh() }
+        let current: Bool?
+        let register: UInt8?
         switch tag - i {
-        case 300:
-            inputs[i].phantom = on
-            // 11.6: the direct path first — 0x15 is touchscreen-diff VERIFIED
-            if let id = t.hwinPhantom[i], !id.isEmpty {
-                onWriteBool?(id, on)
-            } else if isDirectMode?() == true, onDirectPhantom?(i, on) == true {
-                QBLog.log("control: 48V in\(i + 1) → \(on ? "on" : "off") via directUSB")
-            } else {
-                inputs[i].phantom = nil
-                return refresh()
-            }
-            return
-        case 400:
-            inputs[i].softLimit = on
-            // 11.7 sweep-verified: softLimit = 0x11 — no captured id needed
-            if let id2 = t.hwinSoftLimit[i], !id2.isEmpty {
-                id = id2
-                onWriteBool?(id2, on)
-            } else if isDirectMode?() == true, onDirectInputFlag?(0x11, i, on) == true {
-                QBLog.log("control: softLimit in\(i + 1) → \(on ? "on" : "off") via directUSB")
-            } else {
-                inputs[i].softLimit = nil
-                return refresh()
-            }
-            return
-        case 500:
-            inputs[i].polarity = on
-            // 11.7 sweep-verified: polarityInvert Ø = 0x13
-            if let id2 = t.hwinPolarity[i], !id2.isEmpty {
-                id = id2
-                onWriteBool?(id2, on)
-            } else if isDirectMode?() == true, onDirectInputFlag?(0x13, i, on) == true {
-                QBLog.log("control: polarity in\(i + 1) → \(on ? "on" : "off") via directUSB")
-            } else {
-                inputs[i].polarity = nil
-                return refresh()
-            }
-            return
-        default: id = nil
+        case 300: current = inputs[i].phantom; register = 0x15
+        case 400: current = inputs[i].softLimit; register = 0x11
+        case 500: current = inputs[i].polarity; register = 0x13
+        default: return refresh()
         }
-        guard !suppressActions, !isLearning, let id else { return refresh() }
-        onWriteBool?(id, on)
+        // Unknown is not OFF; require a known value before deriving intent.
+        guard let known = current, let reg = register else { return refresh() }
+        let on = !known
+        // AppDelegate selects Glue or direct USB and returns the write result.
+        // Phantom is just register 0x15, so every input flag shares this path.
+        let ok = onInputFlag?(reg, i, on) == true
+        guard ok else {
+            reportWriteFailure()
+            return refresh()
+        }
+        switch tag - i {
+        case 300: inputs[i].phantom = on
+        case 400: inputs[i].softLimit = on
+        case 500: inputs[i].polarity = on
+        default: break
+        }
+        refresh()
     }
 
     // Routing actions (InsertServer)
@@ -6312,44 +6417,48 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
     @objc private func monSlid(_ sender: NSControl) {
         let o = sender.tag - 700
         guard !suppressActions, !isLearning else { return }
-        let v = min(max(sender.doubleValue, AppDelegate.minDB), AppDelegate.maxDB)
-        guard AppDelegate.isValidDB(v) else { return }
+        let v = min(max(sender.doubleValue, GainDomain.minDB), GainDomain.maxDB)
+        guard GainDomain.isValidDB(v) else { return }
         let id = o == 0 ? PathIds.active.hwout0Gain : PathIds.active.hwout1Gain
         guard !id.isEmpty else { return }
+        guard onWriteDouble?(id, v) == true else {
+            reportWriteFailure()
+            return refresh()
+        }
         monitors[o].gain = v
-        onWriteDouble?(id, v)
+        refresh()
     }
 
     /// Mute / Dim / Mono for Main Speakers + Headphones.
     @objc private func monToggleChanged(_ sender: NSButton) {
         let tag = sender.tag
-        let on = sender.state == .on
         let o = tag % 100
-        let t = PathIds.active
-        let id: [UInt8]?
-        // dim/sum's device registers — the direct-mode write when the glue
-        // path-id doesn't exist (offline, no serial to compute it from)
-        let reg: UInt8?
+        guard !suppressActions, !isLearning, (0..<2).contains(o) else { return refresh() }
+        let current: Bool?
+        let register: UInt8
         switch tag - o {
-        case 800:  id = o == 0 ? t.hwout0Mute : t.hwout1Mute; reg = nil
-        case 900:  id = o == 0 ? t.hwout0Dim : t.hwout1Dim;   reg = 0x40
-        case 1000: id = o == 0 ? t.hwout0Sum : t.hwout1Sum;   reg = 0x46
-        default:   id = nil;                                  reg = nil
+        case 800:
+            current = monitors[o].mute
+            register = 0x35
+        case 900:
+            current = monitors[o].dim
+            register = 0x40
+        case 1000:
+            current = monitors[o].sum
+            register = 0x46
+        default: return refresh()
         }
-        guard !suppressActions, !isLearning else { return refresh() }
-        if let id, !id.isEmpty {
-            // the optimistic update the glue/USB echo confirms or reverts
-            if tag - o == 800 { monitors[o].mute = on }
-            if tag - o == 900 { monitors[o].dim = on }
-            if tag - o == 1000 { monitors[o].sum = on }
-            onWriteBool?(id, on)
-        } else if let reg, isDirectMode?() == true,
-                  onDirectOutputFlag?(reg, o, on) == true {
-            // register-backed dim/sum — no path-id exists offline
-            if tag - o == 900 { monitors[o].dim = on }
-            if tag - o == 1000 { monitors[o].sum = on }
-        } else {
-            return refresh()   // nothing written — the toggle snaps back
+        guard let known = current else { return refresh() }
+        let on = !known
+        guard onOutputFlag?(register, o, on) == true else {
+            reportWriteFailure()
+            return refresh()
+        }
+        switch tag - o {
+        case 800: monitors[o].mute = on
+        case 900: monitors[o].dim = on
+        case 1000: monitors[o].sum = on
+        default: break
         }
         refresh()
     }
@@ -6384,7 +6493,7 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
     /// mode) in one batch.
     private func startAutoGainAll() {
         let calibratable = (0..<4).filter { i in
-            if let rl = inputs[i].refLevel { return rl == 1 || rl == 4 }
+            if let rl = inputs[i].refLevel { return rl == .mic || rl == .instrument }
             return false
         }
         guard !calibratable.isEmpty else {
@@ -6400,14 +6509,18 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
     /// Headphones). Not all-muted → mute both; all-muted → unmute both.
     @objc private func muteAllToggled(_ sender: NSButton) {
         guard !suppressActions, !isLearning else { return refresh() }
-        let t = PathIds.active
-        let bothMuted = (monitors[0].mute ?? false) && (monitors[1].mute ?? false)
+        guard let first = monitors[0].mute, let second = monitors[1].mute else {
+            return refresh()
+        }
+        let bothMuted = first && second
         let target = !bothMuted
-        for o in 0..<2 {
-            let id = o == 0 ? t.hwout0Mute : t.hwout1Mute
-            guard !id.isEmpty, monitors[o].mute != target else { continue }
+        for o in 0..<2 where monitors[o].mute != target {
+            guard onOutputFlag?(0x35, o, target) == true else {
+                reportWriteFailure()
+                reconcileDeviceState()
+                return refresh()
+            }
             monitors[o].mute = target
-            onWriteBool?(id, target)
         }
         refresh()
     }
@@ -6458,22 +6571,24 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
             defer { gainKnobs[i].endEditing() }
             guard let db = parseDB(field.stringValue) else { return refresh() }
             let v = min(max(db, 0), 75)
-            let t = PathIds.active
-            if inputs[i].refLevel == nil || (inputs[i].refLevel ?? 1 == 0) {
-                // no live ref level yet — nothing sane to write
+            guard inputs[i].refLevel?.hasPreamp == true else {
+                // Unknown and line modes have no active preamp to write.
                 return refresh()
             }
-            writeInputGain(i, v)
+            _ = writeInputGain(i, v)
             refresh()
         case 750..<752:
             // monitor level (dB) — the monitor knob's inline editor
             let o = field.tag - 750
             defer { monKnobs[o].endEditing() }
-            guard let db = parseDB(field.stringValue), AppDelegate.isValidDB(db) else { return refresh() }
+            guard let db = parseDB(field.stringValue), GainDomain.isValidDB(db) else { return refresh() }
             let id = o == 0 ? PathIds.active.hwout0Gain : PathIds.active.hwout1Gain
             guard !id.isEmpty else { return refresh() }
-            let v = min(max(db, AppDelegate.minDB), AppDelegate.maxDB)
-            onWriteDouble?(id, v)
+            let v = min(max(db, GainDomain.minDB), GainDomain.maxDB)
+            guard onWriteDouble?(id, v) == true else {
+                reportWriteFailure()
+                return refresh()
+            }
             monitors[o].gain = v
             refresh()
         case 2650..<2654:
@@ -6495,7 +6610,7 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
         pollTimer?.invalidate()
         pollTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             guard let self, self.window?.isVisible == true,
-                  self.isGlueConnected?() == true else { return }
+                  self.isDeviceUsable?() == true else { return }
             self.onRequestTree?()
         }
     }
@@ -6536,14 +6651,70 @@ final class QuartetControlController: NSObject, NSWindowDelegate, NSTextFieldDel
     /// Apply the live state to a function toggle (colors/shapes are the
     /// control's own). The ACCESSIBLE state rides along — the engaged
     /// color is never the only carrier of the state.
-    private func setToggle(_ b: NSButton, _ value: Bool?, enabled: Bool) {
-        b.isEnabled = enabled
-        b.state = (value ?? false) ? .on : .off
-        b.setAccessibilityValue((value ?? false) ? "on" : "off")
-        if !enabled, let tip = b.toolTip, !tip.isEmpty, !tip.hasSuffix("— device unavailable") {
-            // keep the control's own tooltip; add the WHY when unavailable
-            b.toolTip = "\(tip)\n— device unavailable"
+    static func knownPairGroup(_ first: Bool?, _ second: Bool?) -> Bool? {
+        guard let first, let second, first == second else { return nil }
+        return first
+    }
+
+    /// The write target for a link click. Consistent pairs toggle; a known
+    /// disagreeing pair is explicitly reconciled to LINKED (both bits set).
+    static func pairGroupWriteTarget(_ first: Bool?, _ second: Bool?) -> Bool? {
+        guard let first, let second else { return nil }
+        return first == second ? !first : true
+    }
+
+    static func toggleAccessibilityValue(_ value: Bool?) -> String {
+        guard let value else { return "unknown" }
+        return value ? "on" : "off"
+    }
+
+    /// Strip only the transient suffixes previously added by `setToggle`.
+    /// This preserves dynamic base tooltips such as LinkPairButton's
+    /// state-dependent text while allowing old reasons to be cleared.
+    static func baseToggleToolTip(_ tip: String?) -> String? {
+        guard let tip else { return nil }
+        let transient = [
+            "— state unknown",
+            "— device unavailable",
+            "— inconsistent — click to link both"
+        ]
+        return tip.components(separatedBy: "\n")
+            .filter { !transient.contains($0) }
+            .joined(separator: "\n")
+    }
+
+    /// Recompute a toggle tooltip from its base on every refresh. Unknown and
+    /// unavailable reasons are independent and never accumulate.
+    static func toggleToolTip(_ base: String?, value: Bool?, deviceAvailable: Bool,
+                              unknownReason: String? = nil) -> String? {
+        guard let base, !base.isEmpty else { return base }
+        var lines = [base]
+        if value == nil { lines.append(unknownReason ?? "— state unknown") }
+        if !deviceAvailable { lines.append("— device unavailable") }
+        return lines.joined(separator: "\n")
+    }
+
+    private func setToggle(_ b: NSButton, _ value: Bool?, enabled: Bool,
+                           deviceAvailable: Bool = true,
+                           unknownEnabled: Bool = false,
+                           unknownAccessibility: String? = nil,
+                           unknownTooltip: String? = nil) {
+        // nil is UNKNOWN, not a real false. A disagreeing known pair can
+        // explicitly opt into an enabled mixed/reconcile presentation.
+        b.isEnabled = enabled && (value != nil || unknownEnabled)
+        if let value {
+            b.state = value ? .on : .off
+        } else {
+            b.state = .mixed
         }
+        b.setAccessibilityValue(value == nil
+            ? (unknownAccessibility ?? Self.toggleAccessibilityValue(nil))
+            : Self.toggleAccessibilityValue(value))
+        let base = Self.baseToggleToolTip(b.toolTip)
+        let reason = value == nil ? (unknownTooltip ?? "— state unknown") : nil
+        b.toolTip = Self.toggleToolTip(base, value: value,
+                                       deviceAvailable: deviceAvailable,
+                                       unknownReason: reason)
     }
 
     private func findTyped(_ node: [String: Any], _ type: String) -> [String: Any]? {
@@ -6690,7 +6861,7 @@ extension QuartetControlController {
 
     func shortcutOutputTrim(up: Bool, step: Double) {
         let i = selectedOutputIndex
-        trimKnobs[i].doubleValue = min(max(trimKnobs[i].doubleValue + (up ? step : -step), -64), 6)
+        trimKnobs[i].doubleValue = min(max(trimKnobs[i].doubleValue + (up ? step : -step), GainDomain.softwareTrimMin), GainDomain.softwareTrimMax)
         trimSlid(trimKnobs[i])
     }
 

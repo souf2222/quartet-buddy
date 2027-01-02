@@ -240,21 +240,40 @@ final class DirectUSBClient {
         }
     }
 
-    /// An input's preamp gain (bRequest 0x10, address = input + 2, the
-    /// clamp(dB+48) byte). The device applies it to the input preamp.
+    /// The active preamp register for an app input mode: Mic uses 0x34 and
+    /// Instrument uses 0x3e. Line modes do not have a preamp gain register.
+    static func gainRegister(forAppMode app: Int) -> UInt8? {
+        InputMode(rawValue: app)?.gainRegister
+    }
+
+    /// Compatibility wrapper for the canonical protocol-domain decoder.
+    /// New code should use `ProtocolDomain.boolean(fromByte:)` directly.
+    static func boolean(fromByte byte: UInt8) -> Bool? {
+        ProtocolDomain.boolean(fromByte: byte)
+    }
+
+    /// Clamp before converting to Int: finite but enormous values must not
+    /// trap, and NaN/infinity must be rejected rather than guessed.
+    static func gainByte(for db: Double) -> UInt8? {
+        guard db.isFinite else { return nil }
+        let clamped = min(max(db, 0), 75)
+        return UInt8(clamped.rounded())
+    }
+
+    /// An input's preamp gain, using the register for the ACTIVE mode.
+    /// `appMode` is required: line and unknown modes cannot silently target
+    /// Mic. The preamp range is 0…75 dB UP, so the byte is |dB|.
     @discardableResult
-    func setInputGain(input: UInt16, db: Double) -> Bool {
-        guard let dev = device else { return false }
+    func setInputGain(input: UInt16, db: Double, appMode: InputMode) -> Bool {
+        guard let dev = device, let bRequest = appMode.gainRegister,
+              let byte = Self.gainByte(for: db) else { return false }
         var req = IOUSBDeviceRequest()
         req.bmRequestType = 0x40
-        req.bRequest = 0x34             // the per-INPUT gain (sibling of the output's 0x33)
+        req.bRequest = bRequest
         req.wValue = 0
         req.wIndex = input
         req.wLength = 1
-        // the preamp range is 0…75 dB UP, so the byte = |dB| (NOT the mixer's
-        // dB+48): live-verified 11/7 — in0 read 0x21 = 33 dB, in1 0x2b = 43 dB
-        let clamped = Swift.max(0, Swift.min(75, Int(db.rounded())))
-        let d = NSMutableData(bytes: [UInt8(clamped)], length: 1)
+        let d = NSMutableData(bytes: [byte], length: 1)
         do {
             try sendSync(dev, req, data: d, timeout: 0.5)
             return true
@@ -269,10 +288,10 @@ final class DirectUSBClient {
     /// the device's 0x16 TYPE byte. COMPLETE, touchscreen-verified 11/7
     /// across three hardware switches: 0=+4dBu, 1=−10dBV, 2=Mic, 3=Instrument.
     static func deviceByte(forAppMode app: Int) -> UInt8? {
-        switch app { case 1: return 2; case 2: return 0; case 3: return 1; case 4: return 3; default: return nil }
+        InputMode(rawValue: app)?.deviceByte
     }
-    static func appMode(forDeviceByte b: UInt8) -> Int {
-        switch b { case 0: return 2; case 1: return 3; case 2: return 1; case 3: return 4; default: return 1 }
+    static func appMode(forDeviceByte b: UInt8) -> InputMode? {
+        InputMode.fromDeviceByte(b)
     }
 
     // MARK: HID event watcher — the encoder + touchscreen are a HID device
@@ -390,27 +409,12 @@ final class DirectUSBClient {
         }
     }
 
-    /// +48V phantom power per input (bRequest 0x15, wIndex = the input) —
-    /// VERIFIED 11/7: the user's touchscreen 48V toggle flipped in0's 0x15
-    /// from 0x00 to 0x01 (the only register that moved).
+    /// +48V phantom power per input. Compatibility wrapper for the single
+    /// input-flag write path (register 0x15); new callers should use
+    /// `setInputFlag(0x15, input:…, on:…)` directly.
     @discardableResult
     func setPhantom(input: UInt16, on: Bool) -> Bool {
-        guard let dev = device else { return false }
-        var req = IOUSBDeviceRequest()
-        req.bmRequestType = 0x40
-        req.bRequest = 0x15
-        req.wValue = 0
-        req.wIndex = input
-        req.wLength = 1
-        let d = NSMutableData(bytes: [on ? UInt8(1) : UInt8(0)], length: 1)
-        do {
-            try sendSync(dev, req, data: d, timeout: 0.5)
-            return true
-        } catch {
-            lastError = "phantom: \(error.localizedDescription)"
-            QBLog.log("directUSB: \(lastError)")
-            return false
-        }
+        setInputFlag(0x15, input: input, on: on)
     }
 
     /// An input's TYPE — bRequest 0x16, wIndex = the input, 1 byte.

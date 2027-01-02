@@ -91,7 +91,7 @@ final class AutoGainEngine {
 
     // MARK: - per-input session
 
-    private final class Session {
+    final class Session {
         var params: StartParams
         var phase: Phase = .listening
         var listenStart = Date()
@@ -115,6 +115,15 @@ final class AutoGainEngine {
             self.appliedGain = params.currentGain
             self.lastWrittenGain = params.currentGain
         }
+
+        /// Record a hardware write only when the transport succeeded. This
+        /// pure state rule is covered by the hardware-free regression suite.
+        @discardableResult
+        func recordWrite(_ value: Double, succeeded: Bool) -> Bool {
+            guard succeeded else { return false }
+            lastWrittenGain = value
+            return true
+        }
         func resetWindow() {
             winPeakDBFS = nil
             winRmsDBFS = nil
@@ -136,8 +145,10 @@ final class AutoGainEngine {
         case failed       // not enough signal, too hot, …
     }
 
-    /// Engine → hardware: write an input's ACTIVE mode preamp gain (glue).
-    var writeGain: ((Int, Double) -> Void)?
+    /// Engine → hardware: write an input's ACTIVE mode preamp gain through
+    /// the controller/AppDelegate transport owner. The Boolean result is
+    /// required so a failed write is never recorded as an applied gain.
+    var writeGain: ((Int, Double) -> Bool)?
     /// Live status (input index, SHORT message for the strip, optional
     /// detail line for the expandable detail popover, the SECONDS LEFT
     /// for the countdown beside Cancel).
@@ -346,7 +357,7 @@ final class AutoGainEngine {
             let up = Self.floorStep(min(s.lastWrittenGain + cfg.nudgeMaxDB, Self.maxGainDB))
             QBLog.log(String(format: "autogain: IN %d silent → climb %.1f → %.1f dB",
                              i + 1, s.lastWrittenGain, up))
-            write(i, up, s)
+            guard write(i, up, s) else { return }
             return
         }
         let desired = s.lastWrittenGain + target - peak
@@ -356,7 +367,7 @@ final class AutoGainEngine {
         guard abs(newGain - s.lastWrittenGain) > 0.05 else { return }
         QBLog.log(String(format: "autogain: IN %d peak %.1f dBFS → preamp %.1f → %.1f dB",
                          i + 1, peak, s.lastWrittenGain, newGain))
-        write(i, newGain, s)
+        guard write(i, newGain, s) else { return }
     }
 
     /// Clipping: −6 dB, restart the track. ≤ 4 attempts per session.
@@ -378,7 +389,7 @@ final class AutoGainEngine {
         }
         QBLog.log(String(format: "autogain: IN %d CLIPPING → %.1f dB, restarting (attempt %d/%d)",
                          i + 1, lower, s.attempts, cfg.maxAttempts))
-        write(i, lower, s)
+        guard write(i, lower, s) else { return }
         s.phase = .listening
         s.listenStart = Date()
         s.lastNudge = s.listenStart
@@ -420,7 +431,7 @@ final class AutoGainEngine {
             if corrected < s.appliedGain - 0.04 {
                 QBLog.log(String(format: "autogain: IN %d verify peak %.1f dBFS → reduce %.1f → %.1f dB",
                                  i + 1, peak, excess, corrected))
-                write(i, corrected, s)
+                guard write(i, corrected, s) else { return }
                 s.appliedGain = corrected
             }
         } else {
@@ -445,13 +456,24 @@ final class AutoGainEngine {
 
     // MARK: - write + teardown
 
-    /// Central write: clamp, floor to 0.1 dB, drop settling audio, record.
-    private func write(_ i: Int, _ value: Double, _ s: Session) {
+    /// Central write: clamp, floor to 0.1 dB, drop settling audio, and record
+    /// only after the transport reports success. A failed write terminates
+    /// this session as failed instead of letting the engine report success.
+    @discardableResult
+    private func write(_ i: Int, _ value: Double, _ s: Session) -> Bool {
+        guard value.isFinite else { return false }
         let v = Self.floorStep(min(max(value, Self.minGainDB), Self.maxGainDB))
         discardBefore = DispatchTime.now().uptimeNanoseconds
             + UInt64(cfg.settleSeconds * 1_000_000_000)
-        writeGain?(i, v)
-        s.lastWrittenGain = v
+        let succeeded = writeGain?(i, v) == true
+        guard s.recordWrite(v, succeeded: succeeded) else {
+            QBLog.log("autogain: IN \(i + 1) hardware write failed at \(v) dB")
+            finish(session: s,
+                   line: String(format: "Auto Gain · Input %d — hardware write failed; calibration stopped.", i + 1),
+                   outcome: .failed, restore: true)
+            return false
+        }
+        return true
     }
 
     /// Terminal for one session: restore if asked, report, drop it.
@@ -464,8 +486,11 @@ final class AutoGainEngine {
         if restore {
             let original = Self.floorStep(min(max(s.originalGain, Self.minGainDB), Self.maxGainDB))
             if abs(s.lastWrittenGain - original) > 0.05 {
-                writeGain?(i, original)
-                QBLog.log(String(format: "autogain: IN %d restored %.1f dB", i + 1, original))
+                if writeGain?(i, original) == true {
+                    QBLog.log(String(format: "autogain: IN %d restored %.1f dB", i + 1, original))
+                } else {
+                    QBLog.log(String(format: "autogain: IN %d restore write failed at %.1f dB", i + 1, original))
+                }
             }
         }
         sessions[i] = nil

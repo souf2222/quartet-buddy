@@ -45,7 +45,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
     /// Talkback source picker: `readTalkback` → the helper app's subtree
     /// description (sources + selection), `writeTalkbackSource` → the
     /// source-device + channel writes.
-    var readTalkback: (() -> AppDelegate.TalkbackSourceDescription?)?
+    var readTalkback: (() -> TalkbackSourceDescription?)?
     var writeTalkbackSource: ((String, Int) -> Void)?
 
     /// Hardware mixers (Settings ▸ Quartet ▸ Hardware Mixers): the two
@@ -162,14 +162,27 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
         selectPane(.shortcuts)
     }
 
+    /// Which visible surfaces a refresh may touch. The hardware mixer window
+    /// is independent of Settings: closing Settings must not starve its live
+    /// read-backs, while hidden Settings pages must not be rebuilt.
+    static func refreshTargets(settingsVisible: Bool, mixerVisible: Bool) -> (settings: Bool, mixers: Bool) {
+        (settingsVisible, settingsVisible || mixerVisible)
+    }
+
     func refresh() {
-        guard window != nil else { return }
-        rebuildTalkback()
-        refreshTalkbackSource()
-        rebuildProcessing()
-        rebuildShortcuts()
-        refreshQuartet()
-        refreshMixers()
+        let targets = Self.refreshTargets(settingsVisible: window?.isVisible == true,
+                                          mixerVisible: mixerWindow?.isVisible == true)
+        guard targets.settings || targets.mixers else { return }
+        if targets.settings {
+            rebuildTalkback()
+            refreshTalkbackSource()
+            rebuildProcessing()
+            rebuildShortcuts()
+            refreshQuartet()
+        }
+        if targets.mixers {
+            refreshMixers()
+        }
     }
 
     // MARK: - build (the shared page shell)
@@ -1083,14 +1096,25 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
         touchscreenSyncing = true
         defer { touchscreenSyncing = false }
         for (key, check) in touchscreenChecks {
-            if let props, let v = GlueClient.intIn(props, key) {
-                check.state = v == 1 ? .on : .off
-                check.isEnabled = true
-            } else if let v = readFlagDirect?(key) {
-                // 11.7 offline: the device answers the flag registers directly
-                check.state = v != 0 ? .on : .off
+            let value: Bool?
+            if let props, let glued = GlueClient.boolIn(props, key) {
+                value = glued
+            } else if let v = readFlagDirect?(key),
+                      let direct = ProtocolDomain.boolean(fromByte: v) {
+                // 11.7 offline: only protocol 0/1 bytes are valid flags.
+                value = direct
+            } else {
+                value = nil
+            }
+            // Unknown is not a stale ON/OFF: show mixed and expose "unknown"
+            // to accessibility before disabling the checkbox.
+            if let value {
+                check.state = value ? .on : .off
+                check.setAccessibilityValue(value ? "on" : "off")
                 check.isEnabled = true
             } else {
+                check.state = .mixed
+                check.setAccessibilityValue("unknown")
                 check.isEnabled = false
             }
         }
@@ -1561,6 +1585,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
     /// the pan derives from the L/R difference.
     private func refreshMixers() {
         guard !mixerStrips.isEmpty else { return }
+        guard window?.isVisible == true || mixerWindow?.isVisible == true else { return }
         mixerSuppress = true
         defer { mixerSuppress = false }
         let plane = mixerPlane
@@ -1880,7 +1905,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
     @objc private func hwoutTrimChanged(_ sender: NSSlider) {
         let pair = sender.tag - 3700
         guard !hwoutTrimSuppress, (0...2).contains(pair) else { return }
-        let db = min(AppDelegate.hwoutTrimMax, max(AppDelegate.hwoutTrimMin,
+        let db = min(GainDomain.hardwareTrimMax, max(GainDomain.hardwareTrimMin,
             (sender.doubleValue * 2).rounded() / 2))   // 0.5 dB steps, clamped
         sender.doubleValue = db
         hwoutTrimReadouts[pair].stringValue = String(format: "%.1f dB", db)
@@ -1953,7 +1978,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
             }
             // tree values outside the hard range can't be shown — the
             // slider clamps them (the next change writes the clamp back)
-            let shown = min(AppDelegate.hwoutTrimMax, max(AppDelegate.hwoutTrimMin, db))
+            let shown = min(GainDomain.hardwareTrimMax, max(GainDomain.hardwareTrimMin, db))
             dash.isHidden = true
             slider.isHidden = false
             slider.isEnabled = connected
